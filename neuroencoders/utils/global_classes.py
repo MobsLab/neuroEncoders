@@ -18,6 +18,7 @@ import tempfile
 os.environ.setdefault(
     "TF_CPP_MIN_LOG_LEVEL", "2"
 )  # 0=all, 1=no Info, 2=no Warnings, 3=no Errors
+import os
 import os.path
 import warnings
 from datetime import date
@@ -40,6 +41,7 @@ from pynapple import (
     TsGroup,
     Tsd,
     TsdFrame,
+    compute_perievent,
     compute_tuning_curves,
 )
 from scipy.ndimage import gaussian_filter1d
@@ -55,8 +57,10 @@ if TYPE_CHECKING:
     from neuroencoders.utils.MOBS_Functions import Mouse_Results
 from neuroencoders.utils.viz_params import (
     MIDDLE_COLOR,
+    SAFEFAR_COLOR,
     SAFE_CENTER_COLOR,
     SAFE_COLOR,
+    SHOCKFAR_COLOR,
     SHOCK_CENTER_COLOR,
     SHOCK_COLOR,
 )
@@ -74,29 +78,63 @@ MAZE_COORDS = np.array(
         [0, 0],
     ]
 )
+# ZONEDEF = np.array(
+#     [
+#         [[0, 0.35], [0, 0.43]],  # shock
+#         [[0, 0.35], [0.43, 1]],  # shock center
+#         [[0.35, 0.65], [0.75, 1]],  # center
+#         [[0.65, 1], [0.43, 1]],  # safe center
+#         [[0.65, 1], [0, 0.43]],  # safe
+#     ]
+# )
+# ZONELABELS = ["Shock", "ShockCenter", "Center", "SafeCenter", "Safe"]
+
+# TODO: switch to 7-zone maze
+
 ZONEDEF = np.array(
     [
-        [[0, 0.35], [0, 0.43]],  # shock
-        [[0, 0.35], [0.43, 1]],  # shock center
-        [[0.35, 0.65], [0.75, 1]],  # center
-        [[0.65, 1], [0.43, 1]],  # safe center
-        [[0.65, 1], [0, 0.43]],  # safe
+        [[0, 0.35], [0, 0.4]],
+        [[0, 0.35], [0.4, 0.75]],
+        [[0, 0.35], [0.75, 1]],
+        [[0.35, 0.65], [0.75, 1]],
+        [[0.65, 1], [0.75, 1]],
+        [[0.65, 1], [0.4, 0.75]],
+        [[0.65, 1], [0, 0.4]],
     ]
 )
-ZONELABELS = ["Shock", "ShockCenter", "Center", "SafeCenter", "Safe"]
-
-ZONE_COLORS = [
-    SHOCK_COLOR,  # Hot Pink
-    SHOCK_CENTER_COLOR,  # Orchid
-    MIDDLE_COLOR,  # Lavender
-    SAFE_CENTER_COLOR,  # Periwinkle
-    SAFE_COLOR,  # Cornflower Blue
+ZONELABELS = [
+    "Shock",
+    "ShockCenter",
+    "ShockFar",
+    "Center",
+    "SafeFar",
+    "SafeCenter",
+    "Safe",
 ]
+
+ZONE_COLORS = {
+    "Shock": SHOCK_COLOR,  # Hot Pink
+    "ShockCenter": SHOCK_CENTER_COLOR,  # Orchid
+    "Center": MIDDLE_COLOR,  # Lavender
+    "SafeCenter": SAFE_CENTER_COLOR,  # Periwinkle
+    "Safe": SAFE_COLOR,  # Cornflower Blue
+    "ShockFar": SHOCKFAR_COLOR,  # Dark Pink
+    "SafeFar": SAFEFAR_COLOR,  # Dark Blue
+}
 
 DEFAULT_GRIDSIZE = (20, 20)
 
 MIN_LIN_SPEED = 0.05
 MAX_LIN_SPEED = 0.35
+
+PHASE_MAPPING = {
+    "training": 0,
+    "pre": 1,
+    "full_pre": 2,
+    "cond": 3,
+    "post": 4,
+    "extinct": 5,
+}
 
 
 # Helper function to check if a position is in a zone
@@ -667,7 +705,7 @@ class DataHelper(Project):
             lin_pos = lin_pos.flatten()
             df["lin_pos"] = lin_pos
             lin_speed = df["lin_pos"].diff() / dt
-            not_allowed = not_allowed | (lin_speed > 0.15)
+            not_allowed = not_allowed | (np.abs(lin_speed) > 0.15)
 
         df.loc[not_allowed, ["x", "y"]] = np.nan
         df["x_clean"] = df["x"].rolling(window=5, center=True, min_periods=1).median()
@@ -1001,7 +1039,7 @@ class DataHelper(Project):
         """
         self.xlims = [self.lower_x, self.upper_x]
         self.ylim = self.ylim
-        self.zone_height = 0.43
+        self.zone_height = 0.4
 
         self.maze_coords = [
             [0, 0],
@@ -1016,7 +1054,7 @@ class DataHelper(Project):
         ]
         self.shock_zone = [
             [0, 0],
-            [0, 0.43],
+            [0, self.zone_height],
             [self.lower_x, self.zone_height],
             [self.lower_x, 0],
             [0, 0],
@@ -1032,10 +1070,12 @@ class DataHelper(Project):
 
         self.ZoneDef = [
             [[0, self.lower_x], [0, self.zone_height]],  # shock
-            [[self.upper_x, 1], [0, self.zone_height]],  # safe
+            [[0, self.lower_x], [self.zone_height, self.ylim]],  # shock center
+            [[0, self.lower_x], [self.ylim, 1]],  # shock FAR
             [[self.lower_x, self.upper_x], [self.ylim, 1]],  # center
-            [[0, self.lower_x], [self.zone_height, 1]],  # shock center
-            [[self.upper_x, 1], [self.zone_height, 1]],  # safe center
+            [[self.upper_x, 1], [self.ylim, 1]],  # safe FAR
+            [[self.upper_x, 1], [self.zone_height, self.ylim]],  # safe center
+            [[self.upper_x, 1], [0, self.zone_height]],  # safe
         ]
         self.ZoneLabels = ZONELABELS
 
@@ -1558,7 +1598,7 @@ class DataHelper(Project):
                     AlignedXtsd[zone_mask],
                     AlignedYtsd[zone_mask],
                     "--.",
-                    color=self.zone_colors[z],
+                    color=self.zone_colors[zone],
                 )
 
         ax.axhline(0, color="k")
@@ -1620,7 +1660,7 @@ class DataHelper(Project):
                 width=zone[0, 1] - zone[0, 0],
                 height=zone[1, 1] - zone[1, 0],
                 alpha=0.8,
-                color=ZONE_COLORS[i],
+                color=ZONE_COLORS[ZONELABELS[i]],
                 label=ZONELABELS[i],
                 zorder=1,
             )
@@ -1692,7 +1732,7 @@ class DataHelper(Project):
                 width=0.2,
                 height=0.35,
                 alpha=0.6,
-                color=ZONE_COLORS[i],
+                color=ZONE_COLORS[ZONELABELS[i]],
                 label=ZONELABELS[i],
                 zorder=1,
             )
@@ -1966,9 +2006,7 @@ class DataHelper(Project):
 
         return self.freeze_epochs
 
-    def get_slow_breathing_freeze_epochs(
-        self, before=0.0, after=0.15, thresh=4.5, network_path=None, **kwargs
-    ):
+    def get_slow_breathing_freeze_epochs(self, thresh=4.5, network_path=None, **kwargs):
         freeze_epochs = self.get_freeze_epochs()
         if freeze_epochs is None:
             warnings.warn(
@@ -1983,11 +2021,11 @@ class DataHelper(Project):
 
         under_thresh = breathing_rate.threshold(thresh, "below").time_support
 
-        return freeze_epochs.intersect(under_thresh)
+        self.slow_freeze_epochs = freeze_epochs.intersect(under_thresh)
 
-    def get_fast_breathing_freeze_epochs(
-        self, before=0.0, after=0.15, thresh=4.5, network_path=None, **kwargs
-    ):
+        return self.slow_freeze_epochs
+
+    def get_fast_breathing_freeze_epochs(self, thresh=4.5, network_path=None, **kwargs):
         freeze_epochs = self.get_freeze_epochs()
         if freeze_epochs is None:
             warnings.warn(
@@ -2002,7 +2040,9 @@ class DataHelper(Project):
 
         above_thresh = breathing_rate.threshold(thresh, "above").time_support
 
-        return freeze_epochs.intersect(above_thresh)
+        self.fast_freeze_epochs = freeze_epochs.intersect(above_thresh)
+
+        return self.fast_freeze_epochs
 
     def get_ripples_epochs(self, before=0.0, after=0.15):
         self.tRipples = self.fullBehavior["Times"].get("tRipples", None)
@@ -2044,14 +2084,26 @@ class DataHelper(Project):
             return self.stim_epochs
 
     def get_mov_epochs(self):
-        speed_filter = Tsd(
-            t=self.fullBehavior["positionTime"].flatten(),
-            d=self.fullBehavior["Times"]["speedFilter"],
+
+        t = self.fullBehavior["positionTime"].flatten()
+        d = self.fullBehavior["Speed"].flatten()
+        if t.shape[0] == d.shape[0] + 1:
+            t = t[1:]  # Align time and speed arrays if needed
+        speed_tsd = TsdFrame(t=t, d=d)
+        speed_df = speed_tsd.as_dataframe()
+        rolling_median = speed_df.rolling(window=5, center=True, min_periods=1).median()
+        smoothed_speed = Tsd(
+            rolling_median.index.values,
+            rolling_median.values.flatten(),
+            time_support=speed_tsd.time_support,
         )
-        mov_epoch = speed_filter.threshold(
-            0.5, "above"
-        ).time_support.merge_close_intervals(0.2)
-        return mov_epoch
+        self.mov_epochs = (
+            smoothed_speed.threshold(3, "aboveequal")
+            .time_support.merge_close_intervals(0.2)
+            .drop_short_intervals(1)
+        )
+
+        return self.mov_epochs
 
     def add_sleep_scoring(
         self,
@@ -2110,7 +2162,8 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "sws_epochs" in sleep_scoring:
-            return sleep_scoring["sws_epochs"]
+            self.sws_epochs = sleep_scoring["sws_epochs"]
+            return self.sws_epochs
 
         raise KeyError("SleepScoring cache does not contain 'sws_epochs'.")
 
@@ -2142,7 +2195,8 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "rem_epochs" in sleep_scoring:
-            return sleep_scoring["rem_epochs"]
+            self.rem_epochs = sleep_scoring["rem_epochs"]
+            return self.rem_epochs
 
         raise KeyError("SleepScoring cache does not contain 'rem_epochs'.")
 
@@ -2174,7 +2228,8 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "wake_epochs" in sleep_scoring:
-            return sleep_scoring["wake_epochs"]
+            self.wake_epochs_in_sleep = sleep_scoring["wake_epochs"]
+            return self.wake_epochs_in_sleep
 
         raise KeyError("SleepScoring cache does not contain 'wake_epochs'.")
 
@@ -2206,7 +2261,8 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "microwake_epochs" in sleep_scoring:
-            return sleep_scoring["microwake_epochs"]
+            self.microwake_epochs = sleep_scoring["microwake_epochs"]
+            return self.microwake_epochs
 
         raise KeyError("SleepScoring cache does not contain 'microwake_epochs'.")
 
@@ -2238,10 +2294,12 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "spindle_epochs" in sleep_scoring:
-            return sleep_scoring["spindle_epochs"]
+            self.spindle_epochs = sleep_scoring["spindle_epochs"]
+            return self.spindle_epochs
 
         if "SpindlesEpoch_PFCx_epochs" in sleep_scoring:
-            return sleep_scoring["SpindlesEpoch_PFCx_epochs"]
+            self.spindle_epochs = sleep_scoring["SpindlesEpoch_PFCx_epochs"]
+            return self.spindle_epochs
 
         raise KeyError(
             f"Spindle Scoring cache does not contain 'spindle_epochs'. Found keys: {list(sleep_scoring.keys())}."
@@ -2275,13 +2333,16 @@ class DataHelper(Project):
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if "deltas_PFCx_epochs" in delta_scoring:
-            return delta_scoring["deltas_PFCx_epochs"]
+            self.delta_epochs = delta_scoring["deltas_PFCx_epochs"]
+            return self.delta_epochs
 
         if "delta_epochs" in delta_scoring:
-            return delta_scoring["delta_epochs"]
+            self.delta_epochs = delta_scoring["delta_epochs"]
+            return self.delta_epochs
 
         if "alldeltas_PFCx_epochs" in delta_scoring:
-            return delta_scoring["alldeltas_PFCx_epochs"]
+            self.delta_epochs = delta_scoring["alldeltas_PFCx_epochs"]
+            return self.delta_epochs
 
         raise KeyError(
             f"Delta Scoring cache does not contain 'delta_epochs'. Found keys: {list(delta_scoring.keys())}"
@@ -2314,11 +2375,13 @@ class DataHelper(Project):
             spikes, shanks, spikedata = loadSpikeData(folder)
             spike_group = TsGroup(spikes)
             self._lazy_cache[cache_key] = spike_group
+            self._lazy_cache["shanks"] = shanks
             if len(self._lazy_cache) > 8:
                 self._lazy_cache.pop(next(iter(self._lazy_cache)))
 
         if add_to_attr:
             self.spikeData = spike_group
+            self.shank_info = self._lazy_cache["shanks"]
 
         return spike_group
 
@@ -2523,7 +2586,7 @@ class DataHelper(Project):
         data_spectro: Optional[np.ndarray] = None,
         spectro_tsd: Optional[TsdFrame] = None,
         **kwargs,
-    ) -> tuple[Tsd, Tsd]:
+    ) -> Tuple[Tsd, Tsd]:
         """
         Convert spectrogram data into dominant frequencies and power over time.
 
@@ -2560,7 +2623,7 @@ class DataHelper(Project):
         # 1. Handle optional arguments (varargin equivalent)
         bin_size = kwargs.get("bin_size", 1)
         frequency_band = kwargs.get("frequency_band", [2, 8])
-        smooth_fact = kwargs.get("smooth_fact", None)
+        smooth_fact = kwargs.get("smooth_fact", 2)
 
         print(
             f"Using bin_size={bin_size}, frequency_band={frequency_band}, smooth_fact={smooth_fact}"
@@ -2665,7 +2728,7 @@ class DataHelper(Project):
         Compute firing rate from spike data using a Gaussian kernel.
 
         Args:
-            spike_group: A nap.TsGroup containing spike times. If None, uses self.spikeData.
+            spike_group: A TsGroup containing spike times. If None, uses self.spikeData.
             bin_size: Size of the bins for counting spikes (in seconds).
         """
 
@@ -2680,7 +2743,12 @@ class DataHelper(Project):
 
         return firing_rates_smoothed
 
-    def get_zone_occupancy(self, session_type="TestPre", zone: str = "Shock"):
+    def get_zone_occupancy(
+        self,
+        session_type="TestPre",
+        num_sess: Optional[int] = None,
+        zone: str = "Shock",
+    ):
         """Calculates the ratio of time spent in a specific zone during a given
 
         behavioral session epoch (matching the original CalculateZoneOccupancy logic).
@@ -2706,12 +2774,18 @@ class DataHelper(Project):
         # Find matching session index
         session_id = []
         for idx, name in enumerate(session_names):
-            if session_type.lower() in name.lower():
-                session_id.append(idx)
+            if "sleep" in name.lower():
+                continue
+            if (
+                session_type.lower() in name.lower()
+                or name.lower() in session_type.lower()
+            ):
+                if num_sess is None or len(session_id) < num_sess:
+                    session_id.append(idx)
 
         if not session_id:
             # Fallback tracking indicator if name matching fails
-            raise ValueError(
+            raise KeyError(
                 f"Session type '{session_type}' not found in recording metadata."
             )
 
@@ -2742,7 +2816,11 @@ class DataHelper(Project):
         return np.sum(in_zone_mask) / len(pos_tsd)
 
     def get_first_entry_latency(
-        self, session_type="TestPre", zone: str = "Shock", max_duration=None
+        self,
+        session_type="TestPre",
+        num_sess: Optional[int] = None,
+        zone: str = "Shock",
+        max_duration=None,
     ):
         """Calculates the entry latency (in seconds) using exact ZONEDEF bounds."""
         # 1. Match session name tracking intervals
@@ -2753,12 +2831,18 @@ class DataHelper(Project):
         # Find matching session index
         session_id = []
         for idx, name in enumerate(session_names):
-            if session_type.lower() in name.lower():
-                session_id.append(idx)
+            if "sleep" in name.lower():
+                continue
+            if (
+                session_type.lower() in name.lower()
+                or name.lower() in session_type.lower()
+            ):
+                if num_sess is None or len(session_id) < num_sess:
+                    session_id.append(idx)
 
         if not session_id:
             # Fallback tracking indicator if name matching fails
-            raise ValueError(
+            raise KeyError(
                 f"Session type '{session_type}' not found in recording metadata."
             )
 
@@ -2966,7 +3050,7 @@ class Params:
             self.windowSize = windowSize  # in seconds
             self.windowSizeMS = int(windowSize * 1000)  # in milliseconds
 
-        self.earlyStop_start = kwargs.pop("earlyStop_start", 23)
+        self.earlyStop_start = kwargs.pop("earlyStop_start", 30)
         # add the helper object
         self.helper = helper
         # Initialize all other parameters...
@@ -3050,9 +3134,9 @@ class Params:
             2 if not self.isTransformer else 4
         )  # changed num_layers to 1 for a test
         self.lstmLayers = kwargs.pop("lstmLayers", default_lstm_layers)
-        self.dropoutCNN = kwargs.pop("dropoutCNN", 0.25)
+        self.dropoutCNN = kwargs.pop("dropoutCNN", 0.15)
         self.lstmSize = kwargs.pop("lstmSize", 64)
-        default_dropout_lstm = 0.3 if not self.isTransformer else 0.15
+        default_dropout_lstm = 0.15
         self.dropoutLSTM = kwargs.pop("dropoutLSTM", default_dropout_lstm)
 
         # if we dont expand the feature dimension before feeding to the transformer, we need to account for the nGroups factor
@@ -3069,7 +3153,7 @@ class Params:
 
         self.GaussianGridSize = kwargs.pop("GaussianGridSize", DEFAULT_GRIDSIZE)
         self.GaussianSigma = kwargs.pop(
-            "GaussianSigma", 0.03
+            "GaussianSigma", 0.08
         )  # 1/44 ~= 0.023, so it should cover ~3 bins if gris size is 45*45
         # if grid size is 30*30, then 0.05 should cover ~1.5 bins
         self.GaussianEps = kwargs.pop("GaussianEps", 1e-6)
@@ -3210,6 +3294,10 @@ class Params:
         self.use_vq_bottleneck = kwargs.pop("use_vq_bottleneck", True)
         self.use_diversity_loss = kwargs.pop("use_diversity_loss", False)
         self.use_waveform_autoencoder = kwargs.pop("use_waveform_autoencoder", True)
+
+        self.positional_encoding_type = kwargs.pop(
+            "positional_encoding_type", "ordinal"
+        )
 
     def save_params_to_json(self):
         """
@@ -3393,7 +3481,7 @@ class SpatialConstraintsMixin:
             )
             return gauss
 
-    def windowed_soft_argmax(self, probs, window_size=9):
+    def windowed_soft_argmax(self, probs, window_size=5):
         """
         Refines position to sub-pixel precision in normalized [0, 1] space.
         probs: (B, H, W) tensor
@@ -3439,6 +3527,8 @@ class SpatialConstraintsMixin:
             w_probs_norm = w_probs / (
                 tf.reduce_sum(w_probs, axis=[1, 2], keepdims=True) + 1e-8
             )
+            w_xc = tf.cast(w_xc, w_probs_norm.dtype)
+            w_yc = tf.cast(w_yc, w_probs_norm.dtype)
 
             # 8. Compute refined Center of Mass in [0, 1] space
             refined_x = tf.reduce_sum(w_probs_norm * w_xc, axis=[1, 2])
@@ -3503,9 +3593,12 @@ class SpatialConstraintsMixin:
 
             # Renormalize (safety)
             allowed_mask = self.get_allowed_mask(use_tensorflow=True)
+            allowed_mask = kops.cast(allowed_mask, dtype=probs.dtype)
             probs_allowed = probs * allowed_mask
             sum_p = kops.sum(probs_allowed, axis=[1, 2], keepdims=True)
-            probs_allowed /= sum_p + self.common_eps
+            probs_allowed /= sum_p + kops.cast(
+                self.common_eps, dtype=probs_allowed.dtype
+            )
 
             # 3. Decode Coordinates
             if mode == "expectation":
@@ -3521,6 +3614,12 @@ class SpatialConstraintsMixin:
                 raise ValueError(
                     f"Invalid mode {mode}, choose 'expectation' or 'argmax' or 'soft_argmax'"
                 )
+
+            ex = kops.cast(ex, dtype=probs_allowed.dtype)
+            ey = kops.cast(ey, dtype=probs_allowed.dtype)
+            self.Xc_tf = kops.cast(self.Xc_tf, dtype=probs_allowed.dtype)
+            self.Yc_tf = kops.cast(self.Yc_tf, dtype=probs_allowed.dtype)
+            self.common_eps = kops.cast(self.common_eps, dtype=probs_allowed.dtype)
 
             # 4. Variance
             varx = kops.sum(
@@ -3787,15 +3886,25 @@ class SpatialConstraintsMixin:
                         self.maze_params_dict["x_min"],
                         self.maze_params_dict["gap_x_min"],
                     ],
-                    [self.maze_params_dict["y_min"], 0.43],
+                    [self.maze_params_dict["y_min"], 0.4],
                 ],  # zone shock
                 [
                     [
                         self.maze_params_dict["x_min"],
                         self.maze_params_dict["gap_x_min"],
                     ],
-                    [0.43, self.maze_params_dict["y_max"]],
+                    [0.4, self.maze_params_dict["gap_y_min"]],
                 ],  # zone shock center
+                [
+                    [
+                        self.maze_params_dict["x_min"],
+                        self.maze_params_dict["gap_x_min"],
+                    ],
+                    [
+                        self.maze_params_dict["gap_y_min"],
+                        self.maze_params_dict["y_max"],
+                    ],
+                ],  # zone shock FAR
                 [
                     [
                         self.maze_params_dict["gap_x_min"],
@@ -3811,14 +3920,24 @@ class SpatialConstraintsMixin:
                         self.maze_params_dict["gap_x_max"],
                         self.maze_params_dict["x_max"],
                     ],
-                    [0.43, self.maze_params_dict["y_max"]],
+                    [
+                        self.maze_params_dict["gap_y_min"],
+                        self.maze_params_dict["y_max"],
+                    ],
+                ],  # zone safe FAR
+                [
+                    [
+                        self.maze_params_dict["gap_x_max"],
+                        self.maze_params_dict["x_max"],
+                    ],
+                    [0.4, self.maze_params_dict["gap_y_min"]],
                 ],  # zone safe center
                 [
                     [
                         self.maze_params_dict["gap_x_max"],
                         self.maze_params_dict["x_max"],
                     ],
-                    [self.maze_params_dict["y_min"], 0.43],
+                    [self.maze_params_dict["y_min"], 0.4],
                 ],  # zone safe
             ]
         )
@@ -3892,48 +4011,42 @@ class TuningCurvesPlotter:
     A simple shared module to compute and plot tuning curves, that can be used across different figure classes. The main idea is to have a consistent way to compute and plot tuning curves, and to be able to reuse the same code across different figures. This is especially useful for the linear tuning curves, which are used in several figures and need to be ordered in a consistent way.
     """
 
-    def compute_linear_tuning_curves_order(
+    def _get_preferred_positions(
         self,
-        lin_place_fields: List[np.ndarray] | np.ndarray,
+        tuning_curves: List[np.ndarray] | np.ndarray,
         bin_edges: np.ndarray,
-        sort_map: Optional[np.ndarray] = None,
-        list_neurons: Optional[List[int] | np.ndarray] = None,
+        smooth_sigma: float = 1.0,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
-        Based on the linear tuning curves, compute an ordering of the neurons to plot them in a more interpretable way. If sort_map is provided, use it directly as the order. Otherwise, compute the preferred linear position for each neuron and sort by that. If list_neurons is provided, only keep those neurons in the final order and place fields.
+        Computes the preferred positions by finding the argmax of a Gaussian-smoothed
+        tuning curve. This avoids the "center of mass" artifact in non-linear or
+        multi-peak environments while remaining robust to single-bin noise spikes.
 
         Args:
-            lin_place_fields (list of np.ndarray): List of linear tuning curves for each neuron.
-            bin_edges (np.ndarray): Edges of the bins used for the linear tuning curves.
-            sort_map (list of int, optional): Predefined order of neuron indices. If None, the order will be computed based on preferred linear positions.
-            list_neurons (list of int, optional): List of neuron indices to include in the final order. If None, all neurons will be included.
-
-        Returns:
-            ordered_lin_place_fields (np.ndarray): Linear tuning curves ordered according to the computed or provided sort_map.
-            linear_pos_argsort (list of int): The order of neuron indices used for sorting.
+            smooth_sigma (float): Standard deviation for Gaussian kernel. Higher
+                                  values mean more smoothing.
         """
+        tuning_curves = np.array(tuning_curves)
+        # Calculate the center of each bin
+        bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2.0
 
-        if sort_map is None:
-            preferred_linear_positions = []
-            for tuning_curve in lin_place_fields:
-                if np.any(tuning_curve > 0):
-                    peak_idx = np.argmax(tuning_curve)
-                    preferred_pos = (bin_edges[peak_idx] + bin_edges[peak_idx + 1]) / 2
-                    preferred_linear_positions.append(preferred_pos)
-                else:
-                    preferred_linear_positions.append(bin_edges[0])
+        preferred_linear_positions = []
+        for curve in tuning_curves:
+            if np.any(curve > 0):
+                # Smooth the curve to ignore noisy single-bin spikes
+                smoothed_curve = gaussian_filter1d(curve, sigma=smooth_sigma)
 
-            preferred_linear_positions = np.array(preferred_linear_positions)
-            linear_pos_argsort = np.argsort(preferred_linear_positions)
-        else:
-            linear_pos_argsort = sort_map
+                # Take the argmax of the smoothed curve
+                peak_idx = np.argmax(smoothed_curve)
+                preferred_linear_positions.append(bin_centers[peak_idx])
+            else:
+                # Default to start of track if neuron doesn't fire
+                preferred_linear_positions.append(bin_centers[0])
 
-        if list_neurons is not None:
-            lin_place_fields = np.array(lin_place_fields)[list_neurons]
+        preferred_linear_positions = np.array(preferred_linear_positions)
+        sort_indices = np.argsort(preferred_linear_positions)
 
-        ordered_lin_place_fields = np.array(lin_place_fields)[linear_pos_argsort]
-
-        return ordered_lin_place_fields, np.array(linear_pos_argsort)
+        return preferred_linear_positions, sort_indices
 
     def normalize_tuning_curves(self, matrix, method="minmax", return_cmap=False):
         """
@@ -4011,6 +4124,7 @@ class TuningCurvesPlotter:
         scaling_method = calc_kwargs.pop("scaling", "minmax")
         mask = calc_kwargs.pop("mask", None)
         title = calc_kwargs.pop("title", "Linear Tuning Curves")
+        origin = kwargs.pop("origin", "lower")
 
         if normalize:
             fields, cmap, norm, cb_label = self.normalize_tuning_curves(
@@ -4021,23 +4135,31 @@ class TuningCurvesPlotter:
             cmap = "viridis"
             norm = mcolors.Normalize(vmin=np.min(fields), vmax=np.nanmax(fields))
             cb_label = "Firing Rate"
-            if isclose(np.nanmin(fields), -1) and isclose(np.nanmax(fields), 1):
+            if isclose(np.nanmin(fields), -1, rel_tol=1e-4) and isclose(
+                np.nanmax(fields), 1, rel_tol=1e-4
+            ):
                 cmap = "RdBu_r"
                 norm = mcolors.TwoSlopeNorm(vmin=-1, vcenter=0, vmax=1)
                 cb_label = "Normalized Firing Rate (-1 to 1)"
-            elif isclose(np.nanmin(fields), 0) and isclose(np.nanmax(fields), 1):
+            elif isclose(np.nanmin(fields), 0, rel_tol=1e-4) and isclose(
+                np.nanmax(fields), 1, rel_tol=1e-4
+            ):
                 cmap = "cmc.batlow"
                 norm = mcolors.TwoSlopeNorm(
                     vmin=0, vcenter=np.nanmedian(fields), vmax=1
                 )
                 cb_label = "Normalized Firing Rate (0-1)"
+            else:
+                print(
+                    f"Did not find any particular normalization pattern, min={np.nanmin(fields)}, max={np.nanmax(fields)}"
+                )
 
         fields = fields[mask] if mask is not None else fields
         im = ax.imshow(
             fields,
             cmap,
             norm,
-            origin="lower",
+            origin=origin,
             extent=(0, 1, 0, fields.shape[0]),
             aspect="auto",
         )
@@ -4081,18 +4203,7 @@ class TuningCurvesPlotter:
 
         phase_build = "_training"
 
-        # Check dynamically if the delayed subpopulation exists in this dataset
-        has_delayed = (
-            "tuning_curves_delayed_on_subset" in analysis_data
-            and "id_neurons_delayed_on" in analysis_data
-        )
-        if has_delayed:
-            n_delayed = analysis_data["tuning_curves_delayed_on_subset"][
-                phase_build
-            ].shape[0]
-            has_delayed = n_delayed > 0  # ensure it's not empty
-
-        # 1. Extract exact neuron counts per sub-population (axis 0)
+        # 1. Dynamically check neuron counts
         n_on = analysis_data["tuning_curves_on_subset"][phase_build].shape[0]
         n_neutral = analysis_data["tuning_curves_uninfluenced_subset"][
             phase_build
@@ -4100,59 +4211,73 @@ class TuningCurvesPlotter:
         n_off = analysis_data["tuning_curves_off_subset"][phase_build].shape[0]
         n_all = analysis_data["tuning_curves_all_phases"][phase_build].shape[0]
 
-        # Define descriptive category labels for the plot
+        has_delayed = (
+            "tuning_curves_delayed_on_subset" in analysis_data
+            and phase_build in analysis_data["tuning_curves_delayed_on_subset"]
+        )
+        n_delayed = (
+            analysis_data["tuning_curves_delayed_on_subset"][phase_build].shape[0]
+            if has_delayed
+            else 0
+        )
+        has_delayed = n_delayed > 0
+
+        # Define labels
         on_label = f"ON Cells (n={n_on})"
         neutral_label = f"Neutral Cells (n={n_neutral})"
         off_label = f"OFF Cells (n={n_off})"
         all_label = f"ALL Neurons (n={n_all})"
-        if has_delayed:
-            delayed_label = f"Delayed ON Cells (n={n_delayed})"
+        delayed_label = f"Delayed ON Cells (n={n_delayed})" if has_delayed else ""
 
-        # Smooth ground-truth full-session baselines
-        tc_on_base = gaussian_filter1d(
-            analysis_data["tuning_curves_on_subset"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
-        )
-        tc_neu_base = gaussian_filter1d(
-            analysis_data["tuning_curves_uninfluenced_subset"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
-        )
-        tc_off_base = gaussian_filter1d(
-            analysis_data["tuning_curves_off_subset"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
-        )
-        tc_all_base = gaussian_filter1d(
-            analysis_data["tuning_curves_all_phases"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
-        )
-        if has_delayed:
-            tc_del_base = gaussian_filter1d(
-                analysis_data["tuning_curves_delayed_on_subset"][phase_build],
-                sigma=spatial_smooth_sigma,
-                axis=1,
+        def safe_smooth(arr):
+            if arr is not None and len(arr) > 0 and arr.shape[0] > 0:
+                return gaussian_filter1d(arr, sigma=spatial_smooth_sigma, axis=1)
+            return np.empty(
+                (0, arr.shape[1] if arr is not None and arr.ndim > 1 else 0)
             )
+
+        def safe_pv_corr(base, curr):
+            if base.shape[0] > 0 and curr.shape[0] > 0:
+                res = get_raw_pv_corr(base, curr)
+                return [v for v in res if not np.isnan(v)]
+            return []
+
+        def safe_stack(arrays):
+            valid = [a for a in arrays if a is not None and a.shape[0] > 0]
+            if len(valid) == 0:
+                return np.empty((0, 0))
+            return np.vstack(valid)
+
+        # Smooth baselines
+        tc_on_base = safe_smooth(analysis_data["tuning_curves_on_subset"][phase_build])
+        tc_neu_base = safe_smooth(
+            analysis_data["tuning_curves_uninfluenced_subset"][phase_build]
+        )
+        tc_off_base = safe_smooth(
+            analysis_data["tuning_curves_off_subset"][phase_build]
+        )
+        tc_all_base = safe_smooth(
+            analysis_data["tuning_curves_all_phases"][phase_build]
+        )
+        tc_del_base = (
+            safe_smooth(analysis_data["tuning_curves_delayed_on_subset"][phase_build])
+            if has_delayed
+            else np.empty((0, 0))
+        )
 
         data_rows = []
 
         # =========================================================
-        # INTRA-SESSION TRAIN SPLIT CONTROL (The Natural Drift Anchor)
+        # INTRA-SESSION TRAIN SPLIT CONTROL
         # =========================================================
-        tc_all_h1 = gaussian_filter1d(
-            analysis_data["tuning_curves_all_phases_first_half"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
+        tc_all_h1 = safe_smooth(
+            analysis_data["tuning_curves_all_phases_first_half"][phase_build]
         )
-        tc_all_h2 = gaussian_filter1d(
-            analysis_data["tuning_curves_all_phases_second_half"][phase_build],
-            sigma=spatial_smooth_sigma,
-            axis=1,
+        tc_all_h2 = safe_smooth(
+            analysis_data["tuning_curves_all_phases_second_half"][phase_build]
         )
 
-        stab_all_ctrl = get_raw_pv_corr(tc_all_h1, tc_all_h2) if n_all > 0 else []
+        stab_all_ctrl = safe_pv_corr(tc_all_h1, tc_all_h2)
         for val in stab_all_ctrl:
             data_rows.append(
                 {
@@ -4162,220 +4287,127 @@ class TuningCurvesPlotter:
                 }
             )
 
-        # Optional: Calculate split control stability metrics for delayed subset if requested
-        if has_delayed:
-            tc_del_h1 = gaussian_filter1d(
-                analysis_data["tuning_curves_delayed_on_subset_first_half"][
-                    phase_build
-                ],
-                sigma=spatial_smooth_sigma,
-                axis=1,
-            )
-            tc_del_h2 = gaussian_filter1d(
-                analysis_data["tuning_curves_delayed_on_subset_second_half"][
-                    phase_build
-                ],
-                sigma=spatial_smooth_sigma,
-                axis=1,
-            )
-            get_raw_pv_corr(tc_del_h1, tc_del_h2)
-
         # =========================================================
-        # EXPERIMENTAL LONGITUDINAL PHASES (Inter Stability Evaluation)
+        # EXPERIMENTAL LONGITUDINAL PHASES
         # =========================================================
         for phase in ["cond", "post"]:
-            tc_on_curr = gaussian_filter1d(
-                analysis_data["tuning_curves_on_subset"][phase],
-                sigma=spatial_smooth_sigma,
-                axis=1,
+            if phase not in analysis_data["tuning_curves_all_phases"]:
+                continue
+
+            tc_on_curr = safe_smooth(analysis_data["tuning_curves_on_subset"][phase])
+            tc_neu_curr = safe_smooth(
+                analysis_data["tuning_curves_uninfluenced_subset"][phase]
             )
-            tc_neu_curr = gaussian_filter1d(
-                analysis_data["tuning_curves_uninfluenced_subset"][phase],
-                sigma=spatial_smooth_sigma,
-                axis=1,
+            tc_off_curr = safe_smooth(analysis_data["tuning_curves_off_subset"][phase])
+            tc_all_curr = safe_smooth(analysis_data["tuning_curves_all_phases"][phase])
+            tc_del_curr = (
+                safe_smooth(analysis_data["tuning_curves_delayed_on_subset"][phase])
+                if has_delayed
+                else np.empty((0, 0))
             )
-            tc_off_curr = gaussian_filter1d(
-                analysis_data["tuning_curves_off_subset"][phase],
-                sigma=spatial_smooth_sigma,
-                axis=1,
+
+            stab_on = safe_pv_corr(tc_on_base, tc_on_curr)
+            stab_neu = safe_pv_corr(tc_neu_base, tc_neu_curr)
+            stab_off = safe_pv_corr(tc_off_base, tc_off_curr)
+            stab_all = safe_pv_corr(tc_all_base, tc_all_curr)
+            stab_del = safe_pv_corr(tc_del_base, tc_del_curr) if has_delayed else []
+
+            # Lists for independent "Rest excl." sets
+            neu_b = analysis_data["tuning_curves_uninfluenced_subset"][phase_build]
+            neu_c = analysis_data["tuning_curves_uninfluenced_subset"][phase]
+            on_b = analysis_data["tuning_curves_on_subset"][phase_build]
+            on_c = analysis_data["tuning_curves_on_subset"][phase]
+            off_b = analysis_data["tuning_curves_off_subset"][phase_build]
+            off_c = analysis_data["tuning_curves_off_subset"][phase]
+
+            del_b = (
+                [analysis_data["tuning_curves_delayed_on_subset"][phase_build]]
+                if has_delayed
+                else []
             )
-            tc_all_curr = gaussian_filter1d(
-                analysis_data["tuning_curves_all_phases"][phase],
-                sigma=spatial_smooth_sigma,
-                axis=1,
+            del_c = (
+                [analysis_data["tuning_curves_delayed_on_subset"][phase]]
+                if has_delayed
+                else []
             )
+
+            # Rest excl. ON (Neutral + OFF + Delayed)
+            tc_minus_on_base = safe_stack([neu_b, off_b] + del_b)
+            tc_minus_on_curr = safe_stack([neu_c, off_c] + del_c)
+            stab_minus_on = safe_pv_corr(
+                safe_smooth(tc_minus_on_base), safe_smooth(tc_minus_on_curr)
+            )
+
+            # Rest excl. OFF (Neutral + ON + Delayed)
+            tc_minus_off_base = safe_stack([neu_b, on_b] + del_b)
+            tc_minus_off_curr = safe_stack([neu_c, on_c] + del_c)
+            stab_minus_off = safe_pv_corr(
+                safe_smooth(tc_minus_off_base), safe_smooth(tc_minus_off_curr)
+            )
+
+            # Rest excl. Neutral (ON + OFF + Delayed)
+            tc_minus_neu_base = safe_stack([on_b, off_b] + del_b)
+            tc_minus_neu_curr = safe_stack([on_c, off_c] + del_c)
+            stab_minus_neu = safe_pv_corr(
+                safe_smooth(tc_minus_neu_base), safe_smooth(tc_minus_neu_curr)
+            )
+
+            # Rest excl. Delayed ON
             if has_delayed:
-                tc_del_curr = gaussian_filter1d(
-                    analysis_data["tuning_curves_delayed_on_subset"][phase],
-                    sigma=spatial_smooth_sigma,
-                    axis=1,
+                tc_minus_del_base = safe_stack([neu_b, on_b, off_b])
+                tc_minus_del_curr = safe_stack([neu_c, on_c, off_c])
+                stab_minus_del = safe_pv_corr(
+                    safe_smooth(tc_minus_del_base), safe_smooth(tc_minus_del_curr)
                 )
+            else:
+                stab_minus_del = []
 
-            stab_on = get_raw_pv_corr(tc_on_base, tc_on_curr) if n_on > 0 else []
-            stab_neu = (
-                get_raw_pv_corr(tc_neu_base, tc_neu_curr) if n_neutral > 0 else []
-            )
-            stab_off = get_raw_pv_corr(tc_off_base, tc_off_curr) if n_off > 0 else []
-            stab_all = get_raw_pv_corr(tc_all_base, tc_all_curr) if n_all > 0 else []
+            # Append results to rows
+            phase_label = phase.upper()
+            subpop_results = [
+                (stab_on, on_label),
+                (stab_neu, neutral_label),
+                (stab_off, off_label),
+                (stab_all, all_label),
+                (stab_minus_on, "Rest excl. ON"),
+                (stab_minus_off, "Rest excl. OFF"),
+                (stab_minus_neu, "Rest excl. Neutral"),
+            ]
             if has_delayed:
-                stab_del = get_raw_pv_corr(tc_del_base, tc_del_curr)
-
-            # ---------------------------------------------------------
-            # Dynamic Independent "All Minus Self" Combinations Setup
-            # ---------------------------------------------------------
-            # Dynamic builder lists to cleanly isolate independent network sets
-            neu_list_b, neu_list_c = (
-                [analysis_data["tuning_curves_uninfluenced_subset"][phase_build]],
-                [analysis_data["tuning_curves_uninfluenced_subset"][phase]],
-            )
-            on_list_b, on_list_c = (
-                [analysis_data["tuning_curves_on_subset"][phase_build]],
-                [analysis_data["tuning_curves_on_subset"][phase]],
-            )
-            off_list_b, off_list_c = (
-                [analysis_data["tuning_curves_off_subset"][phase_build]],
-                [analysis_data["tuning_curves_off_subset"][phase]],
-            )
-
-            del_list_b, del_list_c = [], []
-            if has_delayed:
-                del_list_b = [
-                    analysis_data["tuning_curves_delayed_on_subset"][phase_build]
-                ]
-                del_list_c = [analysis_data["tuning_curves_delayed_on_subset"][phase]]
-
-            # Rest excl. ON (Combine Neutral + OFF + Delayed)
-            tc_minus_on_base = np.vstack(neu_list_b + off_list_b + del_list_b)
-            tc_minus_on_curr = np.vstack(neu_list_c + off_list_c + del_list_c)
-            stab_minus_on = get_raw_pv_corr(
-                gaussian_filter1d(tc_minus_on_base, sigma=spatial_smooth_sigma, axis=1),
-                gaussian_filter1d(tc_minus_on_curr, sigma=spatial_smooth_sigma, axis=1),
-            )
-
-            # Rest excl. OFF (Combine Neutral + ON + Delayed)
-            tc_minus_off_base = np.vstack(neu_list_b + on_list_b + del_list_b)
-            tc_minus_off_curr = np.vstack(neu_list_c + on_list_c + del_list_c)
-            stab_minus_off = get_raw_pv_corr(
-                gaussian_filter1d(
-                    tc_minus_off_base, sigma=spatial_smooth_sigma, axis=1
-                ),
-                gaussian_filter1d(
-                    tc_minus_off_curr, sigma=spatial_smooth_sigma, axis=1
-                ),
-            )
-
-            # Rest excl. Neutral (Combine ON + OFF + Delayed)
-            tc_minus_neu_base = np.vstack(on_list_b + off_list_b + del_list_b)
-            tc_minus_neu_curr = np.vstack(on_list_c + off_list_c + del_list_c)
-            stab_minus_neu = get_raw_pv_corr(
-                gaussian_filter1d(
-                    tc_minus_neu_base, sigma=spatial_smooth_sigma, axis=1
-                ),
-                gaussian_filter1d(
-                    tc_minus_neu_curr, sigma=spatial_smooth_sigma, axis=1
-                ),
-            )
-
-            # Rest excl. Delayed ON (Combine Neutral + ON + OFF)
-            if has_delayed:
-                tc_minus_del_base = np.vstack(neu_list_b + on_list_b + off_list_b)
-                tc_minus_del_curr = np.vstack(neu_list_c + on_list_c + off_list_c)
-                stab_minus_del = get_raw_pv_corr(
-                    gaussian_filter1d(
-                        tc_minus_del_base, sigma=spatial_smooth_sigma, axis=1
-                    ),
-                    gaussian_filter1d(
-                        tc_minus_del_curr, sigma=spatial_smooth_sigma, axis=1
-                    ),
+                subpop_results.extend(
+                    [
+                        (stab_del, delayed_label),
+                        (stab_minus_del, "Rest excl. Delayed ON"),
+                    ]
                 )
 
-            # Populate dataframe rows
-            for val in stab_on:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": on_label,
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_neu:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": neutral_label,
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_off:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": off_label,
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_all:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": all_label,
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_minus_on:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": "Rest excl. ON",
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_minus_off:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": "Rest excl. OFF",
-                        "Stability (PV R)": val,
-                    }
-                )
-            for val in stab_minus_neu:
-                data_rows.append(
-                    {
-                        "Phase": phase.upper(),
-                        "Cell Type": "Rest excl. Neutral",
-                        "Stability (PV R)": val,
-                    }
-                )
-            if has_delayed:
-                for val in stab_del:
+            for vals, label in subpop_results:
+                for val in vals:
                     data_rows.append(
                         {
-                            "Phase": phase.upper(),
-                            "Cell Type": delayed_label,
-                            "Stability (PV R)": val,
-                        }
-                    )
-                for val in stab_minus_del:
-                    data_rows.append(
-                        {
-                            "Phase": phase.upper(),
-                            "Cell Type": "Rest excl. Delayed ON",
+                            "Phase": phase_label,
+                            "Cell Type": label,
                             "Stability (PV R)": val,
                         }
                     )
 
         df_stab = pd.DataFrame(data_rows)
+        if df_stab.empty:
+            print("Warning: No stability metrics computed. Empty dataframe.")
+            return
 
         # 3. Figure Layout Setup
         fig, ax = plt.subplots(figsize=(16, 8))
 
-        # Construct hue sorting order dynamically based on feature detection flags
-        hue_order = [all_label, on_label, "Rest excl. ON"]
+        hue_order = [all_label]
+        if n_on > 0:
+            hue_order.extend([on_label, "Rest excl. ON"])
         if has_delayed:
             hue_order.extend([delayed_label, "Rest excl. Delayed ON"])
-        hue_order.extend(
-            [off_label, "Rest excl. OFF", neutral_label, "Rest excl. Neutral"]
-        )
+        if n_off > 0:
+            hue_order.extend([off_label, "Rest excl. OFF"])
+        if n_neutral > 0:
+            hue_order.extend([neutral_label, "Rest excl. Neutral"])
 
         palette_dict = {
             all_label: "#4d4d4d",
@@ -4395,60 +4427,67 @@ class TuningCurvesPlotter:
             x="Phase",
             y="Stability (PV R)",
             hue="Cell Type",
-            hue_order=hue_order,
+            hue_order=[h for h in hue_order if h in df_stab["Cell Type"].unique()],
             palette=palette_dict,
             ax=ax,
             width=0.75,
         )
 
-        # =========================================================
-        # 4. CONFIGURING PAIRWISE STATISTICS (Option A + Option B)
-        # =========================================================
+        # 4. Pairwise Statistics Setup
         pairs = []
-
         for phase_id in ["COND", "POST"]:
-            # --- OPTION A: Within-Phase Independent Pairings ---
-            pairs.extend(
-                [
-                    ((phase_id, on_label), (phase_id, "Rest excl. ON")),
-                    ((phase_id, off_label), (phase_id, "Rest excl. OFF")),
-                    ((phase_id, neutral_label), (phase_id, "Rest excl. Neutral")),
-                ]
-            )
+            if phase_id not in df_stab["Phase"].unique():
+                continue
+
+            if n_on > 0:
+                pairs.append(((phase_id, on_label), (phase_id, "Rest excl. ON")))
+                pairs.append((("TRAIN SPLIT", all_label), (phase_id, on_label)))
+            if n_off > 0:
+                pairs.append(((phase_id, off_label), (phase_id, "Rest excl. OFF")))
+                pairs.append((("TRAIN SPLIT", all_label), (phase_id, off_label)))
+            if n_neutral > 0:
+                pairs.append(
+                    ((phase_id, neutral_label), (phase_id, "Rest excl. Neutral"))
+                )
+                pairs.append((("TRAIN SPLIT", all_label), (phase_id, neutral_label)))
             if has_delayed:
                 pairs.append(
                     ((phase_id, delayed_label), (phase_id, "Rest excl. Delayed ON"))
                 )
-
-            # --- OPTION B: Longitudinal Deviations vs Baseline Drift Floor ---
-            pairs.extend(
-                [
-                    (("TRAIN SPLIT", all_label), (phase_id, on_label)),
-                    (("TRAIN SPLIT", all_label), (phase_id, off_label)),
-                    (("TRAIN SPLIT", all_label), (phase_id, neutral_label)),
-                ]
-            )
-            if has_delayed:
                 pairs.append((("TRAIN SPLIT", all_label), (phase_id, delayed_label)))
 
-        # Validate categories exist in the dataframe slice
-        valid_groups = df_stab["Cell Type"].unique()
-        pairs = [
-            p for p in pairs if p[0][1] in valid_groups and p[1][1] in valid_groups
+        # Retain only pairs where both combinations actually have >= 3 observations in the dataframe
+        def has_enough_data(phase, ctype):
+            count = len(
+                df_stab[(df_stab["Phase"] == phase) & (df_stab["Cell Type"] == ctype)]
+            )
+            return count >= 3
+
+        valid_pairs = [
+            p
+            for p in pairs
+            if has_enough_data(p[0][0], p[0][1]) and has_enough_data(p[1][0], p[1][1])
         ]
 
-        if len(pairs) > 0:
-            annotator = Annotator(
-                ax,
-                pairs,
-                data=df_stab,
-                x="Phase",
-                y="Stability (PV R)",
-                hue="Cell Type",
-                hue_order=hue_order,
-            )
-            annotator.configure(test="Mann-Whitney", text_format="star", loc="inside")
-            annotator.apply_and_annotate()
+        if len(valid_pairs) > 0:
+            try:
+                annotator = Annotator(
+                    ax,
+                    valid_pairs,
+                    data=df_stab,
+                    x="Phase",
+                    y="Stability (PV R)",
+                    hue="Cell Type",
+                    hue_order=[
+                        h for h in hue_order if h in df_stab["Cell Type"].unique()
+                    ],
+                )
+                annotator.configure(
+                    test="Mann-Whitney", text_format="star", loc="inside"
+                )
+                annotator.apply_and_annotate()
+            except Exception as e:
+                print(f"Warning: Statannotations failed: {e}")
 
         ax.set_title(
             f"Dual-Dimension Representational Stability Analysis ({around.upper()})",
@@ -4465,6 +4504,7 @@ class TuningCurvesPlotter:
 
         plt.tight_layout()
         if path is not None:
+            os.makedirs(path, exist_ok=True)
             fig.savefig(
                 os.path.join(path, f"dual_stability_stats_{around}.png"), dpi=300
             )
@@ -4890,6 +4930,7 @@ def _compute_tuning_curves_for_result(
     idWindow: int = 0,
     use_speed_filter: bool = True,
     count_thresh: Optional[int] = None,
+    keep_id_neurons: Optional[np.ndarray] = None,
     bin_size: float = 0.05,
     mode: str = "closest",
     **kwargs,
@@ -4898,39 +4939,75 @@ def _compute_tuning_curves_for_result(
 
     n_dims = kwargs.get("n_dims", 2)
     normalize = kwargs.get("normalize", "linear" in feature_name)
-    half = kwargs.get(
-        "half", None
-    )  # Replaces 'on'. Expected values: 'first', 'second', or None
+    half = kwargs.get("half", None)
 
-    if suffix is None:
-        suffix = f"_{results_obj.phase}" if results_obj.phase != "all" else "_training"
-
-    if "_" in suffix:
-        phase = suffix.strip("_")
+    if suffix is not None:
+        if "_" in suffix:
+            phase = suffix.strip("_")
+        else:
+            phase = suffix
+            suffix = "_" + suffix
     else:
-        phase = suffix
-        suffix = "_" + suffix
+        suffix = None
+        phase = None
 
     data_helper = getattr(results_obj, "data_helper", None) or getattr(
         results_obj, "DataHelper", None
     )
-
     if kwargs.get("data_helper", None) is not None:
         data_helper = kwargs["data_helper"]
-
     if data_helper is None:
         raise ValueError("Results object does not expose a data helper.")
 
-    feature = results_obj.resultsNN_phase[suffix].get(feature_name)[idWindow]
-    time = results_obj.resultsNN_phase[suffix]["times"][idWindow].flatten()
-    speedMask = results_obj.resultsNN_phase[suffix]["speedMask"][idWindow].flatten()
+    if suffix is not None:
+        feature = results_obj.resultsNN_phase[suffix].get(feature_name)[idWindow]
+        time = results_obj.resultsNN_phase[suffix]["times"][idWindow].flatten()
+        speedMask = results_obj.resultsNN_phase[suffix]["speedMask"][idWindow].flatten()
+        posIndex = results_obj.resultsNN_phase[suffix]["posIndex"][idWindow].flatten()
+        speeds = results_obj.DataHelper.fullBehavior["Speed"].flatten()
+        base_posIndex = np.arange(
+            results_obj.DataHelper.fullBehavior["Positions"].shape[0]
+        )
+        if base_posIndex.shape[0] == speeds.shape[0] + 1:
+            speeds = np.concatenate((speeds, [speeds[-1]]))
+        speeds = speeds[posIndex]
+    else:
+        feature = results_obj.DataHelper.fullBehavior["Positions"][:, :2]
+        if "linear" in feature_name:
+            feature = results_obj.l_function(feature)[1]
+        time = results_obj.DataHelper.fullBehavior["positionTime"].flatten()
+        speedMask = results_obj.DataHelper.fullBehavior["Times"][
+            "speedFilter"
+        ].flatten()
+        speeds = results_obj.DataHelper.fullBehavior["Speed"]
+        if time.shape[0] == speeds.shape[0] + 1:
+            time = time[1:]
+        if feature.shape[0] == speeds.shape[0] + 1:
+            feature = feature[1:]
 
     try:
         spike_data = data_helper.get_spike_data()
     except FileNotFoundError:
         spike_data = data_helper.get_spike_data(folder=results_obj.network_path)
 
-    above_speed_epoch = Tsd(t=time, d=speedMask).threshold(1, "aboveequal").time_support
+    if kwargs.get("use_pc_only", False):
+        neuron_classif = data_helper.get_neuron_classifications()
+        pc_mask = ["PC" in neur for neur in neuron_classif]
+        spike_data = spike_data[pc_mask]
+
+    speed_tsd = TsdFrame(t=time, d=speeds.flatten())
+    speed_df = speed_tsd.as_dataframe()
+    rolling_median = speed_df.rolling(window=5, center=True, min_periods=1).median()
+    smoothed_speed = Tsd(
+        rolling_median.index.values,
+        rolling_median.values.flatten(),
+        time_support=speed_tsd.time_support,
+    )
+    above_speed_epoch = (
+        smoothed_speed.threshold(3, "aboveequal")
+        .time_support.merge_close_intervals(0.2)
+        .drop_short_intervals(1)
+    )
     not_nan_epoch = (
         Tsd(
             t=data_helper.fullBehavior["positionTime"].flatten(),
@@ -4955,7 +5032,7 @@ def _compute_tuning_curves_for_result(
 
     bin_edges = kwargs.pop("nb_bins", 50 if len(feature.shape) == 1 else 30)
     range_feature = kwargs.pop(
-        "feat_range", (0, 1) if len(feature.shape) == 1 else None
+        "feat_range", (0, 1) if len(feature.shape) == 1 else [(0, 1), (0, 1)]
     )
     feature_names = kwargs.pop(
         "feature_names", [feature_name] if len(feature.shape) == 1 else ["x", "y"]
@@ -4965,9 +5042,7 @@ def _compute_tuning_curves_for_result(
         my_epoch = kwargs.get("epoch")
         epochs_to_use = epochs_to_use.intersect(my_epoch)
 
-    # --- NO LEAKAGE CHRONOLOGICAL SPLIT ---
     if half is not None:
-        print(f"Isolating the {half} half of the session timestamps to block leakage.")
         median_time = np.median(time)
         if half == "first":
             is_half = time <= median_time
@@ -4982,9 +5057,7 @@ def _compute_tuning_curves_for_result(
             elif half == "even":
                 is_half = posIndex % 2 == 0
         else:
-            raise ValueError(
-                f"Invalid value for 'half': {half}. Must be 'first', 'second', or None."
-            )
+            raise ValueError(f"Invalid value for 'half': {half}.")
 
         epochs_half = Tsd(t=time, d=is_half).threshold(1, "aboveequal").time_support
         epochs_to_use = epochs_to_use.intersect(epochs_half)
@@ -4999,23 +5072,51 @@ def _compute_tuning_curves_for_result(
         return_counts=False,
         mode=mode,
     )
-
     tuning_curves = tuning_curves.copy()
 
     sigma = kwargs.pop("sigma", None)
     if sigma is None:
         if len(features.values.shape) == 1 or features.values.shape[1] == 1:
             sigma = (0, 2)
+            tuning_curves.values = gaussian_filter_nan(
+                tuning_curves.values, sigma=sigma
+            )
         elif features.values.shape[1] == 2:
-            sigma = (0, 1.5, 1.5)
+            sigma = (0, 1, 1)
+            allowed_mask = results_obj.get_allowed_mask_for_bin_size(
+                tuning_curves.values.shape[1], tuning_curves.values.shape[2]
+            ).T
+            smoothed = np.empty_like(tuning_curves.values)
+            iterations = kwargs.get("iterations", 5)
+            for i in range(tuning_curves.values.shape[0]):
+                smoothed[i] = topological_smooth(
+                    tuning_curves.values[i], allowed_mask, iterations=iterations
+                )
+            tuning_curves.values = smoothed
         else:
             sigma = 1
+            tuning_curves.values = gaussian_filter_nan(
+                tuning_curves.values, sigma=sigma
+            )
 
-    tuning_curves.values = gaussian_filter_nan(tuning_curves.values, sigma=sigma)
+    id_neurons = np.array(list(spike_data.keys()))
 
-    id_neurons = np.arange(0, len(spike_data))
-    if count_thresh is not None:
-        under_thresh = np.sum(tuning_curves.counts, axis=1) < count_thresh
+    # -------------------------------------------------------------
+    # TEMPLATE MASKING LOGIC
+    # -------------------------------------------------------------
+    if keep_id_neurons is not None:
+        mask = np.isin(id_neurons, keep_id_neurons)
+        tuning_curves = tuning_curves[mask]
+        id_neurons = id_neurons[mask]
+
+    elif count_thresh is not None:
+        under_thresh = (
+            np.nansum(
+                tuning_curves.counts,
+                axis=1 if len(features.values.shape) == 1 else (1, 2),
+            )
+            < count_thresh
+        )
         tuning_curves = tuning_curves[~under_thresh]
         id_neurons = id_neurons[~under_thresh]
 
@@ -5027,12 +5128,120 @@ def _compute_tuning_curves_for_result(
                 return_cmap=kwargs.get("return_cmap", False),
             )
         except ValueError:
-            warn(
-                f"Normalization failed for {results_obj.mouse_name} in {results_obj.phase}. Ensure that the tuning curves have valid values and that the specified method is appropriate."
-            )
             tuning_curves.values = np.ones_like(tuning_curves.values) * np.nan
 
-    return tuning_curves, id_neurons, spike_data, phase
+    extracted_fields = {}
+    if len(features.values.shape) == 2:
+        for pos_idx, py_id in enumerate(id_neurons):
+            rate_map = tuning_curves.values[pos_idx]
+            fields = extract_place_fields(rate_map, threshold_ratio=0.2)
+            extracted_fields[py_id] = fields
+    else:
+        extracted_fields = None
+
+    return tuning_curves, id_neurons, spike_data, phase, extracted_fields
+
+
+def clean_map(rate_map, threshold_ratio=0.2, min_field_size=5, max_iters=50):
+    """
+    Replicates MATLAB's recursive CleanMap function.
+    Finds the global peak; if its associated field is smaller than min_field_size,
+    it zeroes out that tiny field and tries again.
+    """
+    from scipy.ndimage import label
+
+    rate = rate_map.copy()
+
+    for _ in range(max_iters):
+        peak_val = np.nanmax(rate)
+        if peak_val <= 0 or np.isnan(peak_val):
+            break
+
+        peak_idx = np.unravel_index(np.nanargmax(rate), rate.shape)
+
+        # Find the field associated with this peak
+        binary_mask = rate > (threshold_ratio * peak_val)
+        labeled_array, _ = label(binary_mask)
+        peak_label = labeled_array[peak_idx]
+
+        if peak_label == 0:
+            break
+
+        field_mask = labeled_array == peak_label
+        field_size = np.sum(field_mask)
+
+        # If the peak belongs to a tiny field, delete it and repeat
+        if 0 < field_size < min_field_size:
+            rate[field_mask] = 0
+        else:
+            # The peak field is large enough, stop cleaning
+            break
+
+    return rate
+
+
+def extract_place_fields(rate_map, threshold_ratio=0.5, min_field_size=5):
+    """
+    Replicates MATLAB's FindAllPlaceFields logic for extracting discrete
+    firing fields from a 2D rate map using connected components, including CleanMap.
+    """
+    from scipy.ndimage import label
+
+    if np.nanmax(rate_map) <= 0 or np.all(np.isnan(rate_map)):
+        return [np.zeros_like(rate_map, dtype=bool)]
+
+    rate = rate_map.copy()
+    rate[np.isnan(rate)] = 0
+
+    # 1. Clean the map first, exactly like MATLAB
+    rate = clean_map(rate, threshold_ratio, min_field_size)
+
+    fields = []
+    field_sizes = []
+
+    # 2. Find up to 2 candidate fields
+    for i in range(2):
+        peak_val = np.max(rate)
+        if peak_val <= 0:
+            break
+
+        # MATLAB's FindPeakLocation equivalent
+        peak_idx = np.unravel_index(np.argmax(rate), rate.shape)
+
+        # MATLAB's FindFiringField equivalent
+        thresh = threshold_ratio * peak_val
+        binary_mask = rate > thresh
+
+        labeled_array, num_features = label(binary_mask)
+        peak_label = labeled_array[peak_idx]
+
+        if peak_label == 0:
+            break
+
+        field_mask = labeled_array == peak_label
+        f_size = np.sum(field_mask)
+
+        fields.append(field_mask)
+        field_sizes.append(f_size)
+
+        # Remove this firing field from the rate map for next iteration
+        rate[field_mask] = 0
+
+    if len(fields) == 0:
+        return [np.zeros_like(rate_map, dtype=bool)]
+
+    # 3. Choose between the two candidate fields
+    if len(fields) == 1 or field_sizes[1] == 0:
+        return [fields[0]]
+
+    size_relative_difference = field_sizes[1] / field_sizes[0]
+
+    if size_relative_difference > 3.0:
+        return [fields[1]]
+    elif size_relative_difference < 0.33:
+        return [fields[0]]
+    else:
+        return fields  # Returns both fields
 
 
 def smooth_signal(signal, N):
@@ -5204,3 +5413,99 @@ def convert_spectrum_in_frequencies(f, t, data_spectro, **kwargs):
     power_tsd = Tsd(t=time_vector, d=power)
 
     return spectrum_frequency, power_tsd
+
+
+def compute_gap_protected_peth(
+    sess_times, pred_loss, rip_times, window_size, valid_epochs=None
+):
+    """Computes a gap-protected Peri-Event Time Histogram using a single, globally aligned grid."""
+    import numpy as np
+
+    if len(sess_times) < 2 or len(rip_times) == 0:
+        return None
+
+    if isinstance(window_size, (tuple, list)):
+        win_min, win_max = window_size
+    else:
+        win_min, win_max = -window_size, window_size
+
+    # 1. Compute a robust GLOBAL dt (ignoring massive inter-session gaps > 1 second)
+    dts = np.diff(sess_times)
+    median_dt = np.nanmedian(dts[dts < 1.0])
+
+    if np.isnan(median_dt) or median_dt <= 0:
+        return None
+
+    max_allowed_gap = median_dt * 2.0
+
+    # 2. Build one massive, perfectly regular time grid from start to finish (Takes ~2 MB)
+    reg_time = np.arange(sess_times[0], sess_times[-1], median_dt)
+
+    # 3. Interpolate
+    reg_data = np.interp(reg_time, sess_times, pred_loss)
+
+    # 4. Gap Protection: Natively fills the massive inter-session voids with NaNs
+    idx = np.searchsorted(sess_times, reg_time)
+    idx = np.clip(idx, 1, len(sess_times) - 1)
+
+    left_dist = np.abs(reg_time - sess_times[idx - 1])
+    right_dist = np.abs(reg_time - sess_times[idx])
+    min_dist = np.minimum(left_dist, right_dist)
+
+    reg_data[min_dist > max_allowed_gap] = np.nan
+
+    # 5. Wrap in Tsd WITHOUT passing time_support (Keeps it 100% regular for Pynapple)
+    loss_tsd_final = Tsd(t=reg_time, d=reg_data)
+
+    # 6. Restrict the RIPPLES to valid epochs (so we don't analyze home-cage ripples)
+    rip_ts = Ts(t=rip_times)
+    if valid_epochs is not None:
+        rip_ts = rip_ts.restrict(valid_epochs)
+
+    if len(rip_ts) == 0:
+        return None
+
+    # 7. Compute PETH exactly once (Guarantees perfect bin alignment)
+    peth = compute_perievent(
+        data=loss_tsd_final,
+        events=rip_ts,
+        window=(win_min, win_max),
+        epochs=valid_epochs,
+    )
+
+    return peth
+
+
+def topological_smooth(data, mask, iterations=5):
+    """
+    Smooths a 2D array by diffusing mass only through valid neighboring pixels.
+    Acts as a geometry-aware alternative to Gaussian blurring.
+
+    data: 2D numpy array (e.g., your histogram)
+    mask: 2D boolean array (True for valid maze space, False for forbidden)
+    iterations: Higher = wider smoothing radius (approx sigma = sqrt(iterations))
+    """
+    # Ensure data starts with NaNs in the forbidden zones
+    smoothed = data.copy()
+    smoothed[~mask] = np.nan
+
+    for _ in range(iterations):
+        # Shift the matrix to grab nearest neighbors
+        # (padding with NaNs to prevent wrapping around the edges)
+        up = np.pad(smoothed, ((1, 0), (0, 0)), constant_values=np.nan)[:-1, :]
+        down = np.pad(smoothed, ((0, 1), (0, 0)), constant_values=np.nan)[1:, :]
+        left = np.pad(smoothed, ((0, 0), (1, 0)), constant_values=np.nan)[:, :-1]
+        right = np.pad(smoothed, ((0, 0), (0, 1)), constant_values=np.nan)[:, 1:]
+
+        # Stack the center and its 4 neighbors
+        neighbors = np.stack([smoothed, up, down, left, right])
+
+        # nanmean automatically ignores NaN walls and edge boundaries,
+        # mathematically preventing mass from jumping across forbidden zones
+        new_smoothed = np.nanmean(neighbors, axis=0)
+
+        # Re-enforce the absolute boundary
+        new_smoothed[~mask] = np.nan
+        smoothed = new_smoothed
+
+    return smoothed

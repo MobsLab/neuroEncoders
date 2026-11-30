@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 import pykeops
 import tables
-from pynapple import IntervalSet
+from pynapple import IntervalSet, Ts
 
 from neuroencoders.importData.epochs_management import inEpochsMask
 from neuroencoders.importData.rawdata_parser import get_params
@@ -34,7 +34,7 @@ class PaperFiguresSleep:
         bayesMatrices: dict = {},
         timeWindows=[36],
         sleepNames=["PreSleep", "PostSleep"],
-        rippleChoice="start",
+        rippleChoice="center",
         folderFigures=None,
         verbose=True,
     ):
@@ -49,9 +49,9 @@ class PaperFiguresSleep:
         _, self.samplingRate, _ = get_params(self.projectPath.xml)
         match rippleChoice:
             case "start":
-                self.ripCol = 1
+                self.ripCol = 0
             case "center":
-                self.ripCol = 2
+                self.ripCol = 1
             case "end":
                 self.ripCol = 2
 
@@ -191,64 +191,99 @@ class PaperFiguresSleep:
                 self.resultsNN_phase_pkl = {}
             self.resultsNN_phase_pkl.update(ann_results.get("pkl", {}))
 
+        self.load_ripples()
+
+    def load_ripples(self, ripCol=None, redo=False, sleepNames=None, **kwargs):
         # Load ripples
         # TODO: add maskSleep maskSleep = inEpochsMask(ripples[:, rippleChoice], behavior_data["Times"]["sleepEpochs"][:2])
+        ripCol = ripCol if ripCol is not None else self.ripCol
+        sleepNames = sleepNames if sleepNames is not None else self.sleepNames
+
         with tables.open_file(self.projectPath.folder + "nnSWR.mat", "a") as f:
             ripples = f.root.ripple[:, :].transpose()
+
+        all_rip_ts = Ts(t=ripples[:, self.ripCol].astype(np.float64))
 
         timesRipples = {}
         idCloseRipples = {}
         idCloseRipplesInSleep = {}
         timeDistToRipples = {}
-        rippleTimeJ = pykeops.numpy.Vj(
-            ripples[:, self.ripCol].astype(dtype=np.float64)[:, None]
-        )
-        rippleTimeI = pykeops.numpy.Vi(
-            ripples[:, self.ripCol].astype(dtype=np.float64)[:, None]
-        )
-        for isleep, sleepName in enumerate(sleepNames or self.sleepNames):
-            timesRipples[sleepName] = []
-            idCloseRipples[sleepName] = []
-            idCloseRipplesInSleep[sleepName] = []
-            timeDistToRipples[sleepName] = []
+
+        for sName in sleepNames or self.sleepNames:
+            timesRipples[sName] = []
+            idCloseRipples[sName] = []
+            idCloseRipplesInSleep[sName] = []
+            timeDistToRipples[sName] = []
+
             for i in range(len(self.timeWindows)):
-                # Calculating ids of timesteps that are closest to ripple times
-                timesRipples[sleepName].append(ripples[:, self.ripCol])
-                sleep_times = self.resultsNN["times"][sleepName][i]
                 try:
-                    predTime = pykeops.numpy.Vi(
-                        sleep_times.astype(dtype=np.float64)[:, None]
+                    sleep_times = np.asarray(
+                        self.resultsNN["times"][sName][i], dtype=np.float64
                     )
-                except Exception as e:
+                    if (
+                        sleep_times is None
+                        or np.sum(sleep_times) == 0
+                        or np.isnan(sleep_times).all()
+                    ):
+                        raise ValueError("Sleep times are empty or None.")
+                except (KeyError, IndexError, TypeError, ValueError) as e:
                     print(
-                        f"Could not create Vj for {self} sleep_times in {self.timeWindows[i]}: {e}"
+                        f"Warning: Could not load sleep times for {sName} at window {self.timeWindows[i]}: {e}"
                     )
                     continue
-                idCloseRipples[sleepName].append(
-                    ((predTime - rippleTimeJ).abs().argmin(axis=0))[:, 0]
+
+                if len(sleep_times) == 0:
+                    timesRipples[sName].append(np.array([]))
+                    idCloseRipples[sName].append(np.array([], dtype=int))
+                    idCloseRipplesInSleep[sName].append(np.array([], dtype=int))
+                    timeDistToRipples[sName].append(np.array([]))
+                    continue
+
+                # 1. Restrict ripples to the current sleep epoch window
+                sleep_interval = IntervalSet(
+                    start=sleep_times[0] - 2.0, end=sleep_times[-1] + 2.0
                 )
-                # We remove ripple time tat are not inside tjhe predictio time (for exmaple in sleep)
-                idCloseRipplesInSleep[sleepName].append(
-                    idCloseRipples[sleepName][i][
-                        inEpochsMask(
-                            ripples[:, self.ripCol],
-                            [np.min(sleep_times), np.max(sleep_times)],
-                        )
-                    ]
-                )  # aka ripple time
-                # Calculating the distance between the closest ripple time and everytimesteps
-                predTime = pykeops.numpy.Vj(
-                    sleep_times.astype(dtype=np.float64)[:, None]
-                )
-                timeDistToRipples[sleepName].append(
-                    ((predTime - rippleTimeI).abs().min(axis=0))[:, 0]
+                strict_sleep_interval = IntervalSet(
+                    start=sleep_times[0], end=sleep_times[-1]
                 )
 
-        # Output
+                epoch_rip_ts = all_rip_ts.restrict(sleep_interval)
+                epoch_rip_times = epoch_rip_ts.t
+
+                timesRipples[sName].append(epoch_rip_times)
+
+                if len(epoch_rip_times) == 0:
+                    timeDistToRipples[sName].append(np.full_like(sleep_times, np.nan))
+                    idCloseRipples[sName].append(np.array([], dtype=int))
+                    idCloseRipplesInSleep[sName].append(np.array([], dtype=int))
+                    continue
+
+                # 2. KeOps distance from decoding bins to epoch ripples
+                sleep_times_2d = sleep_times[:, None]
+                epoch_rip_2d = epoch_rip_times[:, None]
+
+                predTimeVi = pykeops.numpy.Vi(sleep_times_2d)
+                rippleTimeJ = pykeops.numpy.Vj(epoch_rip_2d)
+
+                min_distances = (predTimeVi - rippleTimeJ).abs().min(axis=1)[:, 0]
+                timeDistToRipples[sName].append(min_distances)
+
+                # 3. Closest decoding index in sleep_times for each epoch ripple
+                predTimeVj = pykeops.numpy.Vj(sleep_times_2d)
+                rippleTimeI = pykeops.numpy.Vi(epoch_rip_2d)
+
+                closest_idx = (rippleTimeI - predTimeVj).abs().argmin(axis=1)[:, 0]
+                idCloseRipples[sName].append(closest_idx)
+
+                # Strict inside-sleep filter
+                strict_mask = epoch_rip_ts.in_interval(strict_sleep_interval)
+                idCloseRipplesInSleep[sName].append(closest_idx[strict_mask])
+
         self.ripples = {
-            "times": ripples[:, self.ripCol],
+            "times": all_rip_ts.t,
             "idCloseRipples": idCloseRipples,
             "idCloseRipplesInSleep": idCloseRipplesInSleep,
+            "idCloseRipplesInWake": idCloseRipplesInSleep,  # Alias for downstream compatibility
             "timeDistToRipples": timeDistToRipples,
         }
 
@@ -256,10 +291,19 @@ class PaperFiguresSleep:
         self,
         prefix: str = "",
         sleepNames: Optional[List[str]] = None,
-        proxy_file: Optional[str] = "maxp",
+        proxy_file: Optional[str] = "entropy",
         **kwargs,
     ) -> Dict[str, Dict[str, List[np.ndarray]]]:
         sleep_names = sleepNames or list(self.sleepNames)
+        if (
+            hasattr(self, "resultsNN")
+            and isinstance(self.resultsNN, dict)
+            and self.resultsNN.get("times", None) is not None
+            and len(self.resultsNN["times"]) > 0
+            and not (kwargs.get("force", False) or kwargs.get("redo", False))
+        ):
+            self.logger.info("Using cached resultsNN.")
+            return self.resultsNN
         results = {
             "times": {},
             "linPred": {},
@@ -304,7 +348,9 @@ class PaperFiguresSleep:
                     pathToSleep, f"{prefix}featurePred"
                 )
                 linear_pred = self._load_csv_result(pathToSleep, f"{prefix}linearPred")
-                time_pred = self._load_csv_result(pathToSleep, f"{prefix}timeStepsPred")
+                time_pred = self._load_csv_result(
+                    pathToSleep, f"{prefix}timeStepsPred", dtype=np.float64
+                )
                 pos_index = self._load_csv_result(
                     pathToSleep, f"{prefix}posIndex", dtype=np.int64
                 )
@@ -527,7 +573,7 @@ class PaperFiguresSleep:
         fig.savefig(os.path.join(self.folderFigures, "distr_sleep_nn.png"))
         fig.savefig(os.path.join(self.folderFigures, "distr_sleep_nn.svg"))
 
-    def fig_sleep_distribution_lossPred(self):
+    def fig_sleep_distribution_lossPred(self, metric="entropy"):
         fig, ax = plt.subplots(
             len(self.timeWindows),
             len(self.sleepNames),
@@ -539,7 +585,7 @@ class PaperFiguresSleep:
         for isleep, sleepName in enumerate(self.sleepNames):
             for i in range(len(self.timeWindows)):
                 ax[i, isleep].hist(
-                    self.resultsNN["predLoss"][sleepName][i], bins=50, color="black"
+                    self.resultsNN[metric][sleepName][i], bins=50, color="black"
                 )
                 ax[i, isleep].set_title(
                     f"{sleepName} predicted loss distribution for {self.timeWindows[i]} ms window",
@@ -555,22 +601,24 @@ class PaperFiguresSleep:
     def fig_sleep_barplot_lossPred(self):
         return self.barplot_sleep_predLoss()
 
-    def barplot_sleep_predLoss(self, sleepNames=None, dirSave=None, suffix=""):
+    def barplot_sleep_predLoss(
+        self, sleepNames=None, metric="entropy", dirSave=None, suffix=""
+    ):
         """Delegate sleep pred-loss barplotting to the shared helper."""
         if dirSave is None:
             dirSave = self.folderFigures
         return barplot_sleep_predLoss(
-            self.resultsNN["predLoss"],
+            self.resultsNN[metric],
             timeWindows=self.timeWindows,
             sleepNames=tuple(sleepNames or self.sleepNames),
             dirSave=dirSave,
             suffix=suffix,
         )
 
-    def fig_ripples_hist_sleep_and_out(self):
+    def fig_ripples_hist_sleep_and_out(self, metric="entropy"):
         """Plot histogram of predicted loss during ripples vs all times."""
         ripple_analysis_utils.plot_ripple_losspredict_distribution(
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             ripple_indices_dict=self.ripples["idCloseRipplesInSleep"],
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,
@@ -589,33 +637,33 @@ class PaperFiguresSleep:
             during_ripples=duringRipples,
         )
 
-    def fig_ripples_scatter_position_lossPred_during_ripples(self):
+    def fig_ripples_scatter_position_lossPred_during_ripples(self, metric="entropy"):
         """Scatter plot of linear predicted position vs predicted loss during ripples."""
         ripple_analysis_utils.plot_ripple_position_vs_losspredict(
             linpred_dict=self.resultsNN["linPred"],
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             ripple_indices_dict=self.ripples["idCloseRipplesInSleep"],
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,
             folder_figures=self.folderFigures,
         )
 
-    def fig_ripples_scatter_time_lossPred_during_ripples(self):
+    def fig_ripples_scatter_time_lossPred_during_ripples(self, metric="entropy"):
         """Scatter plot of time vs predicted loss during ripples."""
         ripple_analysis_utils.plot_ripple_time_vs_losspredict(
             time_dict=self.resultsNN["times"],
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             ripple_indices_dict=self.ripples["idCloseRipplesInSleep"],
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,
             folder_figures=self.folderFigures,
         )
 
-    def fig_ripples_final_figure(self, window=0.4):
+    def fig_ripples_final_figure(self, window=0.4, metric="entropy"):
         """Plot predicted loss as function of time-to-ripple for sleep decoding."""
         ripple_analysis_utils.plot_ripple_time_distance_vs_losspredict(
             time_distance_dict=self.ripples["timeDistToRipples"],
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,
             folder_figures=self.folderFigures,
@@ -623,19 +671,21 @@ class PaperFiguresSleep:
             filename_prefix="lossSleepRipples",
         )
 
-    def fig_position_replay_analysis(self, loss_threshold=0.95):
+    def fig_position_replay_analysis(self, metric="entropy", loss_threshold=0.95):
         """
         Analyze if training positions are more replayed during sleep.
         Compares NN predicted positions with loss predictions, showing
         filtered (high confidence) vs unfiltered predictions.
         """
+        if metric == "entropy":
+            loss_threshold = 0.65
         fig, ax = plt.subplots(2, 3, figsize=(15, 5))
         for isleep, sleepName in enumerate(self.sleepNames):
             if isleep >= 2:
                 break  # Focus on first sleep period
             for i in range(len(self.timeWindows)):
                 linearpos = self.resultsNN["linPred"][sleepName][i]
-                predloss = self.resultsNN["predLoss"][sleepName][i]
+                predloss = self.resultsNN[metric][sleepName][i]
 
                 # All predictions
                 ax[isleep, 0].scatter(linearpos, predloss, s=1, c="grey", alpha=0.5)
@@ -695,11 +745,15 @@ class PaperFiguresSleep:
         fig.savefig(os.path.join(self.folderFigures, "position_replay_analysis.png"))
         fig.savefig(os.path.join(self.folderFigures, "position_replay_analysis.svg"))
 
-    def fig_position_cumulative_distribution(self, nbins=30, thresh=0.95):
+    def fig_position_cumulative_distribution(
+        self, metric="entropy", nbins=30, thresh=0.95
+    ):
         """
         Compare cumulative distributions of sleep predicted positions
         with wake (true) positions, with optional confidence filtering.
         """
+        if metric == "entropy":
+            thresh = 0.65
         # Load true wake positions if available
         lineartruePos_wakebeforeSleep = []
         has_wake_data = 1
@@ -763,7 +817,7 @@ class PaperFiguresSleep:
                 ax[isleep, 0].legend()
 
                 # High confidence filter (loss < 0.5)
-                predloss = self.resultsNN["predLoss"][sleepName][i]
+                predloss = self.resultsNN[metric][sleepName][i]
                 filter_high = np.less_equal(predloss, thresh)
                 ax[isleep, 1].hist(
                     linearpos[filter_high],
@@ -826,7 +880,7 @@ class PaperFiguresSleep:
             os.path.join(self.folderFigures, "position_cumulative_distribution.svg")
         )
 
-    def fig_ripple_density_vs_confidence(self):
+    def fig_ripple_density_vs_confidence(self, metric="entropy"):
         """Analyze correlation between predicted confidence and ripple density using linear regression."""
         # Create binary ripple indicators for each sleep period and window
         ripple_indicators = {}
@@ -837,20 +891,21 @@ class PaperFiguresSleep:
                     sleepName
                 ][i]
                 isRipple = np.zeros(
-                    len(self.resultsNN["predLoss"][sleepName][i]), dtype=bool
+                    len(self.resultsNN[metric][sleepName][i]), dtype=bool
                 )
                 isRipple[idCloseRipplesInSleep] = True
                 ripple_indicators[sleepName].append(isRipple)
 
         ripple_analysis_utils.plot_ripple_density_vs_confidence(
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             ripple_indicators_dict=ripple_indicators,
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,
             folder_figures=self.folderFigures,
+            metric=metric,
         )
 
-    def fig_ripple_density_log_vs_confidence(self):
+    def fig_ripple_density_log_vs_confidence(self, metric="entropy"):
         """Analyze correlation between predicted confidence and log ripple density."""
         # Create binary ripple indicators for each sleep period and window
         ripple_indicators = {}
@@ -861,13 +916,13 @@ class PaperFiguresSleep:
                     sleepName
                 ][i]
                 isRipple = np.zeros(
-                    len(self.resultsNN["predLoss"][sleepName][i]), dtype=bool
+                    len(self.resultsNN[metric][sleepName][i]), dtype=bool
                 )
                 isRipple[idCloseRipplesInSleep] = True
                 ripple_indicators[sleepName].append(isRipple)
 
         ripple_analysis_utils.plot_ripple_density_log_vs_confidence(
-            predloss_dict=self.resultsNN["predLoss"],
+            predloss_dict=self.resultsNN[metric],
             ripple_indicators_dict=ripple_indicators,
             time_windows=self.timeWindows,
             epoch_labels=self.sleepNames,

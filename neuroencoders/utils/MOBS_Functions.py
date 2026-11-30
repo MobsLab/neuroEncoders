@@ -27,7 +27,7 @@ import scipy.stats as stats
 import seaborn as sns
 from joblib import Parallel, delayed
 from matplotlib.cbook import boxplot_stats
-from matplotlib.patches import Patch
+from matplotlib.patches import Patch, Rectangle
 from pynapple import (
     IntervalSet,
     Ts,
@@ -39,8 +39,11 @@ from pynapple import (
     compute_tuning_curves,
 )
 from scipy.io import loadmat
+from scipy.linalg import orth
 from scipy.ndimage import gaussian_filter, gaussian_filter1d
+from scipy.optimize import linear_sum_assignment
 from scipy.signal import find_peaks
+from scipy.special import softmax
 from scipy.stats import pearsonr, spearmanr
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.decomposition import FastICA
@@ -58,10 +61,12 @@ from neuroencoders.importData.gui_elements import connect_points
 from neuroencoders.importData.rawdata_parser import get_behavior
 from neuroencoders.resultAnalysis import print_results
 from neuroencoders.resultAnalysis.paper_figures import PaperFigures
+from neuroencoders.resultAnalysis.print_results import EC
 from neuroencoders.transformData.linearizer import UMazeLinearizer
 from neuroencoders.utils.PathForExperiments import path_for_experiments
 from neuroencoders.utils.func_wrappers import timing
 from neuroencoders.utils.global_classes import (
+    PHASE_MAPPING,
     ZONEDEF,
     ZONELABELS,
     ZONE_COLORS,
@@ -72,8 +77,11 @@ from neuroencoders.utils.global_classes import (
     _compute_tuning_curves_for_result,
     gaussian_filter_nan,
     get_max_nb_spikes,
+    topological_smooth,
 )
-from neuroencoders.utils.global_classes import DataHelper as DataHelperClass
+from neuroencoders.utils.global_classes import (
+    DataHelper as DataHelperClass,
+)
 from neuroencoders.utils.viz_params import (
     ALL_STIMS_COLOR,
     GROUPS_PALETTE,
@@ -101,22 +109,33 @@ EXPORT_COLS = [
     "speed",
     "is_ripples",
     "is_freezing",
+    "is_slow_freezing",
+    "is_fast_freezing",
     "is_stim",
     "is_fast",
-    "certainty",
+    "maxp",
+    "entropy",
     "breathing_rate",
+    "is_sws",
+    "is_rem",
+    "is_microwake",
+    "is_wake_in_sleep",
+    "bayes_x",
+    "bayes_y",
+    "bayes_linear",
 ]
 [EXPORT_COLS.append(f"{zone}_epoch") for zone in ZONELABELS]
 
-PHASE_MAPPING = {
-    "training": 0,
-    "pre": 1,
-    "full_pre": 2,
-    "cond": 3,
-    "post": 4,
-    "extinct": 5,
+SLEEP_STAGE_MAPPING = {
+    "is_sws": "SWS",
+    "is_rem": "REM",
+    "is_microwake": "MicroWake",
+    "is_wake_in_sleep": "Wake",
 }
 EPOCH_MAPPING = {f"{k}_epoch": i for i, k in enumerate(ZONELABELS)}
+
+DEFAULT_THRESHOLD_SD = 4
+
 
 plt.style.use("neuroencoders.mobs")
 
@@ -139,8 +158,8 @@ class LazyMouseResult:
         if self._resolved is None:
             kwargs = self._kwargs.copy()
             suffix = kwargs.pop("suffix", f"_{kwargs.get('phase', '')}")
-            add_training = kwargs.get("add_training", False)
-            add_full_pre = kwargs.get("add_full_pre", False)
+            add_training = kwargs.pop("add_training", False)
+            add_full_pre = kwargs.pop("add_full_pre", False)
             load_pickle = kwargs.pop("load_pickle", False)
             load_bayes = kwargs.pop("load_bayes", False)
             which = kwargs.get("which", "ann")
@@ -157,12 +176,17 @@ class LazyMouseResult:
                     load_pickle=load_pickle,
                 )
                 if load_bayes or which in ["both", "bayes"]:
-                    obj.load_bayes(
-                        suffixes=[suffix],
-                        add_training=add_training,
-                        add_full_pre=add_full_pre,
-                        **kwargs,
-                    )
+                    try:
+                        obj.load_bayes(
+                            suffixes=[suffix],
+                            add_training=add_training,
+                            add_full_pre=add_full_pre,
+                            **kwargs,
+                        )
+                    except Exception as e:
+                        warn(
+                            f"Warning: Failed to load Bayes data for {kwargs.get('mouse_name', 'unknown')} with suffix '{suffix}': {e}"
+                        )
             except FileNotFoundError:
                 obj.load_data(
                     suffixes=[suffix],
@@ -171,12 +195,17 @@ class LazyMouseResult:
                     load_pickle=load_pickle,
                 )
                 if load_bayes or which in ["both", "bayes"]:
-                    obj.load_bayes(
-                        suffixes=[suffix],
-                        add_training=False,
-                        add_full_pre=False,
-                        **kwargs,
-                    )
+                    try:
+                        obj.load_bayes(
+                            suffixes=[suffix],
+                            add_training=False,
+                            add_full_pre=False,
+                            **kwargs,
+                        )
+                    except Exception as e:
+                        warn(
+                            f"Warning: Failed to load Bayes data for {kwargs.get('mouse_name', 'unknown')} with suffix '{suffix}': {e}"
+                        )
 
             object.__setattr__(self, "_resolved", obj)
         return self._resolved
@@ -244,6 +273,7 @@ class AssemblyReactivationPipeline:
         subtask: Optional[str] = None,
         num_templates: int = 3,
         method: str = "pca_ica",
+        interval_minutes: Optional[float] = None,
         y_target: str = "breathing",
         keep_place_cells_only: bool = False,
         keep_mua: bool = True,
@@ -253,6 +283,7 @@ class AssemblyReactivationPipeline:
         max_templates: int = 5,
         fig: bool = False,
         save_fig_path: Optional[str] = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         """Compute population reactivation strength across behavioral blocks.
 
@@ -292,7 +323,26 @@ class AssemblyReactivationPipeline:
         match_bin_size_sec = (
             match_winMS / 1000.0 if match_winMS is not None else bin_size_sec
         )
+        use_pc_only = kwargs.get("use_pc_only", False)
+        keep_place_cells_only = keep_place_cells_only or use_pc_only
+
+        if keep_place_cells_only:
+            print("Note: Only place cells will be retained for assembly extraction.")
+
         all_session_data: Dict[str, Any] = {}
+        if "mouse_name" not in results_df.index.names:
+            if "mouse_name" in results_df.columns:
+                results_df = results_df.set_index(["mouse_name"], append=True)
+            elif (
+                "manipe" in results_df.index.names and "mouse" in results_df.index.names
+            ):
+                mouse_name = (
+                    "M"
+                    + results_df.index.get_level_values("mouse").astype(str)
+                    + results_df.index.get_level_values("manipe").astype(str)
+                )
+                results_df["mouse_name"] = mouse_name
+                results_df = results_df.set_index(["mouse_name"], append=True)
 
         for (mouse_name, manipe), df in results_df.groupby(by=["mouse_name", "manipe"]):
             results = df.iloc[0].results
@@ -351,28 +401,31 @@ class AssemblyReactivationPipeline:
             neuron_types = self._get_neuron_classifications_safe(
                 results, force=force, n_cells=len(spike_group)
             )
+            original_keys = list(spike_group.keys())
 
             valid_indices = []
+            valid_keys = []
             for idx, n_type in enumerate(neuron_types):
                 n_str = str(n_type).lower()
                 if keep_place_cells_only and "pc" not in n_str:
-                    warn(
-                        f"Skipping non-place cell {n_type} at index {idx} in {session_id}"
-                    )
                     continue
                 if "mua" in n_str and not keep_mua:
                     continue
                 if "interneuron" in n_str and not keep_interneurons:
                     continue
                 valid_indices.append(idx)
+                valid_keys.append(original_keys[idx])
 
             if len(valid_indices) < 4:
+                warn(
+                    f"Session {session_id} has too few valid neurons ({len(valid_indices)}). Skipping."
+                )
                 continue
 
             valid_indices = np.array(valid_indices)
-            filtered_spikes = TsGroup({i: spike_group[i] for i in valid_indices})
+            filtered_spikes = TsGroup({i: spike_group[i] for i in valid_keys})
             filtered_types = np.array(neuron_types)[valid_indices]
-            cell_labels = [f"Cell_{i}" for i in valid_indices]
+            cell_labels = [f"Cell_{i}" for i in valid_keys]
 
             # ------------------------------------------------------------------
             # 2. Extract Macro Phase Epochs
@@ -386,6 +439,16 @@ class AssemblyReactivationPipeline:
 
             # Map requested template interval configuration
             template_interval = self._resolve_template_interval(template_period, epochs)
+
+            if interval_minutes is not None:
+                print(
+                    f"Will restrict template interval of {template_period} to the first {interval_minutes} minutes."
+                )
+                t_start = template_interval.start[0]
+                end_time = t_start + (interval_minutes * 60)
+                template_interval = template_interval.intersect(
+                    IntervalSet([t_start, end_time])
+                )
 
             if subtask is not None:
                 try:
@@ -401,6 +464,12 @@ class AssemblyReactivationPipeline:
             q_template_raw_tsgroup = q_tsd_template.restrict(template_interval)
             q_template_raw = q_template_raw_tsgroup.values
             time_template_raw = q_template_raw_tsgroup.index
+            if time_template_raw.size < 30:
+                warn(
+                    f"Template interval for {session_id} is too short ({time_template_raw.size} bins). Skipping this session."
+                )
+                continue
+
             num_bins, num_neurons = q_template_raw.shape
             if num_bins < 10 or num_neurons < 2:
                 continue
@@ -413,63 +482,86 @@ class AssemblyReactivationPipeline:
             # 4. Assembly Extraction (PCA vs PCA+ICA vs ICA)
             # ------------------------------------------------------------------
             method_clean = str(method).lower()
-            if method_clean == "pca":
-                assemblies, eigenvalues, lambda_max, percentile_shuff = (
-                    self._extract_pca(q_template, num_bins, num_neurons, num_templates)
-                )
-            elif method_clean == "pca_ica":
-                assemblies, eigenvalues, lambda_max, percentile_shuff = (
-                    self._extract_pca_ica(
-                        q_template, num_bins, num_neurons, num_templates, random_state
-                    )
-                )
-            elif method_clean == "ica":
-                assemblies, eigenvalues, lambda_max, percentile_shuff = (
-                    self._extract_ica(
-                        q_template, num_neurons, num_templates, random_state
-                    )
-                )
-            elif method_clean == "pls":
-                if y_target == "latency":
-                    latency_shock_zone_post = (
-                        results.DataHelper.get_first_entry_latency(
-                            session_type="TestPost", zone="Shock"
+            from sklearn.exceptions import ConvergenceWarning
+
+            try:
+                if method_clean == "pca":
+                    assemblies, eigenvalues, lambda_max, percentile_shuff = (
+                        self._extract_pca(
+                            q_template, num_bins, num_neurons, num_templates
                         )
                     )
-                    latency_shock_zone_pre = results.DataHelper.get_first_entry_latency(
-                        session_type="TestPre", zone="Shock"
+                elif method_clean == "pca_ica":
+                    try:
+                        assemblies, eigenvalues, lambda_max, percentile_shuff = (
+                            self._extract_pca_ica(
+                                q_template,
+                                num_bins,
+                                num_neurons,
+                                num_templates,
+                                random_state,
+                            )
+                        )
+                    except ConvergenceWarning as e:
+                        warn(
+                            f"Warning: Assembly extraction did not converge for {session_id}. You probably don't have enough data points (found {num_bins=}): {e}"
+                        )
+                elif method_clean == "ica":
+                    assemblies, eigenvalues, lambda_max, percentile_shuff = (
+                        self._extract_ica(
+                            q_template, num_neurons, num_templates, random_state
+                        )
                     )
-                    delta = latency_shock_zone_post - latency_shock_zone_pre
-                elif y_target == "occupancy":
-                    occup_shock_zone_post = results.DataHelper.get_zone_occupancy(
-                        session_type="TestPost", zone="Shock"
+                elif method_clean == "pls":
+                    if y_target == "latency":
+                        latency_shock_zone_post = (
+                            results.DataHelper.get_first_entry_latency(
+                                session_type="TestPost", zone="Shock"
+                            )
+                        )
+                        latency_shock_zone_pre = (
+                            results.DataHelper.get_first_entry_latency(
+                                session_type="TestPre", zone="Shock"
+                            )
+                        )
+                        delta = latency_shock_zone_post - latency_shock_zone_pre
+                    elif y_target == "occupancy":
+                        occup_shock_zone_post = results.DataHelper.get_zone_occupancy(
+                            session_type="TestPost", zone="Shock"
+                        )
+                        occup_shock_zone_pre = results.DataHelper.get_zone_occupancy(
+                            session_type="TestPre", zone="Shock"
+                        )
+                        delta = occup_shock_zone_post - occup_shock_zone_pre
+                    elif y_target == "breathing":
+                        respi_spectro = results.DataHelper.get_respi_data(
+                            network_path=results.network_path
+                        )
+                        breathing_rate, power = (
+                            results.DataHelper.compute_breathing_rate(
+                                spectro_tsd=respi_spectro
+                            )
+                        )
+                        delta = np.nan_to_num(
+                            breathing_rate.interpolate(Ts(time_template_raw)).values
+                        )
+                    else:
+                        raise ValueError(
+                            f"Unknown y_target '{y_target}'. Supported: 'latency', 'occupancy', 'breathing'"
+                        )
+                    assemblies, eigenvalues, lambda_max, percentile_shuff = (
+                        self._extract_pls_assembly(q_template, delta)
                     )
-                    occup_shock_zone_pre = results.DataHelper.get_zone_occupancy(
-                        session_type="TestPre", zone="Shock"
-                    )
-                    delta = occup_shock_zone_post - occup_shock_zone_pre
-                elif y_target == "breathing":
-                    respi_spectro = results.DataHelper.get_respi_data(
-                        network_path=results.network_path
-                    )
-                    breathing_rate, power = results.DataHelper.compute_breathing_rate(
-                        spectro_tsd=respi_spectro
-                    )
-                    delta = np.nan_to_num(
-                        breathing_rate.interpolate(Ts(time_template_raw)).values
-                    )
+
                 else:
                     raise ValueError(
-                        f"Unknown y_target '{y_target}'. Supported: 'latency', 'occupancy', 'breathing'"
+                        f"Unknown method '{method}'. Supported: 'pca', 'pca_ica', 'ica'"
                     )
-                assemblies, eigenvalues, lambda_max, percentile_shuff = (
-                    self._extract_pls_assembly(q_template, delta)
+            except Exception as e:
+                warn(
+                    f"Warning: Assembly extraction failed for {session_id}, mouse {mouse_name} and manipe {manipe} using method '{method_clean}': {e}"
                 )
-
-            else:
-                raise ValueError(
-                    f"Unknown method '{method}'. Supported: 'pca', 'pca_ica', 'ica'"
-                )
+                continue
 
             # ------------------------------------------------------------------
             # 5. Full Session Projection & Reactivation Strength
@@ -602,6 +694,7 @@ class AssemblyReactivationPipeline:
         template_period: str = "cond",
         subtask: Optional[str] = None,
         num_templates: int = 15,
+        interval_minutes: Optional[float] = None,
         method: str = "pca_ica",
         y_target: str = "latency",
         random_state: int = 42,
@@ -740,8 +833,11 @@ class AssemblyReactivationPipeline:
                             else:
                                 raise ValueError(f"Missing latents in {h5_path}")
 
-                            t_data = np.array(loaded_h5["times"]).flatten()
-                            stitched_t.append(t_data)
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             stitched_l.append(l_data)
                     elif os.path.exists(npz_path):
                         with np.load(npz_path, allow_pickle=True) as loaded_npz:
@@ -752,20 +848,26 @@ class AssemblyReactivationPipeline:
                             else:
                                 raise ValueError(f"Missing latents in {npz_path}")
 
-                            t_data = np.array(loaded_npz["times"]).flatten()
-                            stitched_t.append(t_data)
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             stitched_l.append(l_data)
                     elif os.path.exists(pkl_path):
                         with open(pkl_path, "rb") as f:
                             temp_pkl = pickle.load(f)
-                            t_data = np.array(temp_pkl["times"]).flatten()
                             l_data = np.array(
                                 temp_pkl.get(
                                     "latent_output_pooled",
                                     temp_pkl.get("latent_output"),
                                 )
                             )
-                            stitched_t.append(t_data)
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             stitched_l.append(l_data)
 
                 # B. Sleep Phases
@@ -793,37 +895,46 @@ class AssemblyReactivationPipeline:
 
                     if os.path.exists(h5_path):
                         with h5py.File(h5_path, "r") as loaded_h5:
-                            t_data = np.array(loaded_h5["times"]).flatten()
                             l_data = np.array(
                                 loaded_h5.get(
                                     "latent_output_pooled",
                                     loaded_h5.get("latent_output"),
                                 )
                             )
-                            stitched_t.append(t_data)
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             stitched_l.append(l_data)
                     elif os.path.exists(npz_path):
                         with np.load(npz_path, allow_pickle=True) as loaded_npz:
-                            t_data = np.array(loaded_npz["times"]).flatten()
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             l_data = np.array(
                                 loaded_npz.get(
                                     "latent_output_pooled",
                                     loaded_npz.get("latent_output"),
                                 )
                             )
-                            stitched_t.append(t_data)
                             stitched_l.append(l_data)
                     elif os.path.exists(pkl_path):
                         with open(pkl_path, "rb") as f:
                             temp_pkl = pickle.load(f)
-                            t_data = np.array(temp_pkl["times"]).flatten()
                             l_data = np.array(
                                 temp_pkl.get(
                                     "latent_output_pooled",
                                     temp_pkl.get("latent_output"),
                                 )
                             )
-                            stitched_t.append(t_data)
+                            stitched_t.append(
+                                results.resultsNN_phase[p_suffix]["times"][
+                                    idWin
+                                ].flatten()
+                            )  # for now we force using the times from resultsNN because they are float32 (and pkl is float16)
                             stitched_l.append(l_data)
 
                 if not stitched_l:
@@ -852,6 +963,16 @@ class AssemblyReactivationPipeline:
             # ------------------------------------------------------------------
             epochs = self._extract_session_epochs(results)
             template_interval = self._resolve_template_interval(template_period, epochs)
+
+            if interval_minutes is not None:
+                print(
+                    f"Will restrict template interval of {template_period} to the first {interval_minutes} minutes."
+                )
+                t_start = template_interval.start[0]
+                end_time = t_start + (interval_minutes * 60)
+                template_interval = template_interval.intersect(
+                    IntervalSet([t_start, end_time])
+                )
 
             if subtask is not None:
                 try:
@@ -1208,14 +1329,14 @@ class AssemblyReactivationPipeline:
                 ica.fit(whitened_template)
             except ConvergenceWarning:
                 print(
-                    "Warning: FastICA did not converge. Consider increasing max_iter or adjusting tol."
+                    f"Warning: FastICA did not converge with {num_neurons=}. Consider increasing max_iter or adjusting tol."
                 )
                 ica = FastICA(
                     n_components=n_sig,
                     whiten=False,
                     random_state=random_state,
-                    max_iter=2000,
-                    tol=1e-3,
+                    max_iter=5000,
+                    tol=1e-2,
                 )
                 ica.fit(whitened_template)
 
@@ -2230,6 +2351,7 @@ def dict_to_dataframe(Dir: Dict[str, Any]) -> pd.DataFrame:
         "date",
         "Treatment",
         "expe_info",
+        "exp_index",
         "results",
         "network_path",
     ]
@@ -2672,36 +2794,49 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                 f"No path found for mouse {self.mouse_name} with manipulation {self.manipe}."
             )
 
-        if conditions.sum() > 1:
-            if self.exp_index is None or self.exp_index == 0:
-                manipe_in_path = self.Dir[conditions].path.str.contains(
-                    self.manipe, case=False
-                )
-                # also check if we can get a total match between dir.manipe and self.manipe, if so we can use that as a condition
-                exact_manipe_match = (
-                    self.Dir[conditions].manipe.str.lower() == self.manipe.lower()
-                )
-                if exact_manipe_match.sum() == 1:
-                    conditions = conditions & exact_manipe_match
-                elif manipe_in_path.sum() == 1:
-                    conditions = conditions & manipe_in_path
-                else:
-                    raise ValueError(
-                        f"Multiple paths found for mouse {self.mouse_name} with manipulation {self.manipe}. Please specify exp_index to disambiguate and choose one of the following paths:\n{self.Dir[conditions][['path']].to_string()}"
-                    )
-            else:
-                # add as a condition that os.path.basename of path contains exp_index
-                suppl_conditions = self.Dir.path.str.contains(f"exp{self.exp_index}")
-                conditions = conditions & suppl_conditions
+        has_exp_index = (
+            self.exp_index is not None
+            and not (isinstance(self.exp_index, float) and np.isnan(self.exp_index))
+            and int(self.exp_index) > 0
+        )
 
-                if conditions.sum() == 0:
-                    raise ValueError(
-                        f"No path found for mouse {self.mouse_name} with manipulation {self.manipe} and exp_index {self.exp_index}."
-                    )
-                elif conditions.sum() > 1:
-                    raise ValueError(
-                        f"Multiple paths found for mouse {self.mouse_name} with manipulation {self.manipe} and exp_index {self.exp_index}. Please check the exp_index value and choose one of the following paths:\n{self.Dir[conditions][['path']].to_string()}"
-                    )
+        if has_exp_index:
+            target_exp = int(self.exp_index)
+            exp_col = pd.to_numeric(self.Dir.exp_index, errors="coerce")
+            path_matches = self.Dir.path.str.contains(
+                rf"exp{target_exp}(?:/|$)", case=False, regex=True
+            )
+            suppl_conditions = path_matches | (exp_col == target_exp)
+
+            print(
+                f"Using exp_index {target_exp} to filter paths for mouse {self.mouse_name}"
+            )
+            conditions = conditions & suppl_conditions
+
+            if conditions.sum() == 0:
+                raise ValueError(
+                    f"No path found for mouse {self.mouse_name} with manipulation {self.manipe} and exp_index {target_exp}."
+                )
+            elif conditions.sum() > 1:
+                raise ValueError(
+                    f"Multiple paths found for mouse {self.mouse_name} with manipulation {self.manipe} and exp_index {target_exp}. Please check the exp_index value and choose one of the following paths:\n{self.Dir[conditions][['path']].to_string()}"
+                )
+        elif conditions.sum() > 1:
+            manipe_in_path = self.Dir[conditions].path.str.contains(
+                self.manipe, case=False
+            )
+            # also check if we can get a total match between dir.manipe and self.manipe, if so we can use that as a condition
+            exact_manipe_match = (
+                self.Dir[conditions].manipe.str.lower() == self.manipe.lower()
+            )
+            if exact_manipe_match.sum() == 1:
+                conditions = conditions & exact_manipe_match
+            elif manipe_in_path.sum() == 1:
+                conditions = conditions & manipe_in_path
+            else:
+                raise ValueError(
+                    f"Multiple paths found for mouse {self.mouse_name} with manipulation {self.manipe}. Please specify exp_index to disambiguate and choose one of the following paths:\n{self.Dir[conditions][['path']].to_string()}"
+                )
 
         if hasattr(self.Dir, "to_pandas"):
             Dir = self.Dir.to_pandas()
@@ -2914,6 +3049,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                         config=self.bayes_config,
                         phase=self.phase,
                         maze_params=self.data_helper.maze_coords,
+                        data_helper=kwargs.pop("data_helper", self.data_helper),
                         **kwargs,
                     )
                     if kwargs.get("load_bayesMatrices", False):
@@ -3239,7 +3375,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             posIndex = self.resultsNN_phase[phase]["posIndex"][idWindow]
 
         blit = kwargs.pop("blit", True)
-        predicted_probs = None
+        predicted_logits = None
         if kwargs.get("plot_heatmap", False):
             if which.lower() == "ann":
                 self.load_trainers(which="ann", **kwargs)
@@ -3249,6 +3385,10 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                     and kwargs.get("plot_heatmap", False)
                 ):
                     try:
+                        self.load_data(
+                            load_pickle=True,
+                            keys_to_load=["logits_hw"],
+                        )
                         predicted_logits = self.resultsNN_phase_pkl[phase]["logits_hw"][
                             idWindow
                         ]
@@ -3319,6 +3459,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                                 predicted_logits = self.resultsNN_phase_pkl[phase][
                                     "logits_hw"
                                 ][idWindow]
+                            kwargs["predicted_heatmap"] = predicted_logits
                         except FileNotFoundError:
                             print(
                                 f"No decoding_results{phase}.pkl found for window {winMS}."
@@ -3326,8 +3467,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                             self.ann.params.GaussianHeatmap = False
                             kwargs["predicted_heatmap"] = None
                             kwargs["plot_heatmap"] = False
-                            predicted_probs = None
-                    if predicted_probs is not None:
+                            predicted_logits = None
+                    if predicted_logits is not None:
                         try:
                             predicted_probs = (
                                 self.ann.GaussianHeatmap.decode_and_uncertainty(
@@ -3341,6 +3482,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                                     predicted_logits, return_probs=True
                                 )[-1].numpy()
                             )
+
+                kwargs["predicted_heatmap"] = predicted_probs
             else:
                 try:
                     predicted_map = self.resultsBayes_phase_pkl[phase]["probaMaps"][
@@ -3388,6 +3531,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                             idWindow
                         ]
                         predicted_heatmap = np.array(predicted_map)
+                        kwargs["predicted_heatmap"] = predicted_heatmap
                     except FileNotFoundError:
                         print(
                             f"No bayes_decoding_results{phase}.pkl found for window {winMS}."
@@ -3414,6 +3558,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             optional_predicted_dim=speedMaskArray_for_dim,
             blit=blit,
             l_function=kwargs.pop("l_function", self.l_function),
+            network_path=kwargs.pop("network_path", self.network_path),
             **kwargs,
         )
         return plotter
@@ -3625,6 +3770,33 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                     if os.path.exists(frame_path):
                         os.remove(frame_path)
                 print("✅ Temporary frames removed.")
+
+    @timing
+    def save_mp4_parallel(self, winMS=None, output_dir=None, **kwargs):
+        from neuroencoders.importData.gui_elements import AnimatedPositionPlotter
+
+        init_plotter: AnimatedPositionPlotter = self.init_plotter(
+            winMS,
+            output_dir=output_dir,
+            setup_plot=True,
+            init_animation=False,
+            **kwargs,
+        )
+        phase = kwargs.get("phase", self.phase)
+
+        save_path = os.path.join(
+            init_plotter.output_dir,
+            f"mouse_{self.mouse_name}_win_{winMS}_phase{phase}.mp4",
+        )
+        print(f"🎬 Saving video to {save_path} using parallel processing...")
+        init_plotter.save_mp4_parallel(
+            save_path=save_path,
+            fps=kwargs.pop("fps", 40),
+            dpi=kwargs.pop("dpi", 100),
+            every_n_frames=kwargs.pop("every_n_frames", 1),
+            n_workers=min(os.cpu_count() - 1, 24),
+            **kwargs,
+        )
 
     def retrain(self, window=None, which="both", **kwargs):
         """
@@ -3856,7 +4028,17 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
 
                 for id, win in enumerate(self.windows_values):
                     data_helper_win = self.data_helper
-                    resultsNN_suffix = self.resultsNN_phase[suffix]
+                    try:
+                        resultsNN_suffix = self.resultsNN_phase[suffix]
+                    except KeyError:
+                        self.load_data(
+                            suffixes=self.suffixes + [suffix],
+                            redo=True,
+                            add_full_pre="full_pre" in suffix,
+                        )
+                        resultsNN_suffix = self.resultsNN_phase[suffix]
+                        self.suffixes.append(suffix)
+                        self.suffixes = list(set(self.suffixes))
                     if (
                         resultsNN_suffix is None
                         or resultsNN_suffix["posIndex"][id] is None
@@ -3929,8 +4111,17 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                     }
 
                     # Add Bayesian results if available
-                    if has_bayes:
-                        resultsBayes_suffix = self.resultsBayes_phase[suffix]
+                    # if has_bayes:
+                    try:
+                        try:
+                            resultsBayes_suffix = self.resultsBayes_phase[suffix]
+                        except KeyError:
+                            self.load_bayes(
+                                suffixes=self.suffixes + [suffix],
+                                redo=True,
+                                add_full_pre="full_pre" in suffix,
+                            )
+                            resultsBayes_suffix = self.resultsBayes_phase[suffix]
                         row["bayesPred"] = resultsBayes_suffix["featurePred"][id]
                         row["bayesLinPred"] = resultsBayes_suffix["linearPred"][
                             id
@@ -3938,6 +4129,11 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
                         row["bayesProba"] = resultsBayes_suffix["predLoss"][
                             id
                         ].flatten()
+                        row["bayesTime"] = resultsBayes_suffix["times"][id].flatten()
+                    except Exception as e:
+                        print(
+                            f"Warning: Failed to load Bayesian results for mouse {self.mouse_name}, suffix '{suffix}', window {win}. Error: {e}"
+                        )
 
                     data.append(row)
                     pbar.update(1)
@@ -3982,18 +4178,19 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         bin_size = kwargs.pop("bin_size", 0.036)
         mode = kwargs.pop("mode", "closest")
 
-        final, id_neurons, spike_data, phase = _compute_tuning_curves_for_result(
-            self,
-            suffix=suffix,
-            feature_name=feature_name,
-            idWindow=idWindow,
-            use_speed_filter=use_speed_filter,
-            count_thresh=count_thresh,
-            bin_size=bin_size,
-            mode=mode,
-            **kwargs,
+        final, id_neurons, spike_data, phase, extracted_fields = (
+            _compute_tuning_curves_for_result(
+                self,
+                suffix=suffix,
+                feature_name=feature_name,
+                idWindow=idWindow,
+                use_speed_filter=use_speed_filter,
+                count_thresh=count_thresh,
+                bin_size=bin_size,
+                mode=mode,
+                **kwargs,
+            )
         )
-        self.spikeData = spike_data
 
         if kwargs.pop("plot", True):
             ordered, sort_map = self.compute_linear_tuning_curves_order(
@@ -4025,7 +4222,9 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         else:
             fig = ax.figure
 
-        final1d, id_neurons1d, _, _ = _compute_tuning_curves_for_result(self, **kwargs)
+        final1d, id_neurons1d, _, _, extracted_fields = (
+            _compute_tuning_curves_for_result(self, **kwargs)
+        )
         bin_edges = np.linspace(0, 1, final1d.values.shape[1] + 1)
         ordered1d, sort_map = self.compute_linear_tuning_curves_order(
             lin_place_fields=final1d.values,
@@ -4089,13 +4288,14 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         title = kwargs.get("title", "2D Tuning Curves in Order")
 
         sigma = kwargs.pop("sigma", None)
-        final1d, id_neurons1d, _, _ = _compute_tuning_curves_for_result(self, **kwargs)
+        final1d, id_neurons1d, spike_data, _, extracted_fields = (
+            _compute_tuning_curves_for_result(self, **kwargs)
+        )
         bin_edges = np.linspace(0, 1, final1d.values.shape[1] + 1)
         _, sort_map_1d = self.compute_linear_tuning_curves_order(
             lin_place_fields=final1d.values,
             bin_edges=bin_edges,
             sort_map=kwargs.get("sort_map", None),
-            list_neurons=kwargs.get("list_neurons", None),
         )
         path = kwargs.get("path", None)
 
@@ -4103,8 +4303,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         kwargs["sigma"] = sigma
         kwargs["feature_name"] = "featureTrue"
 
-        final2d, id_neurons2d, _, _ = _compute_tuning_curves_for_result(
-            self, n_dims=2, **kwargs
+        final2d, id_neurons2d, _, _, extracted_fields = (
+            _compute_tuning_curves_for_result(self, n_dims=2, **kwargs)
         )
         bin_edges = np.linspace(0, 1, final2d.values.shape[1] + 1)
 
@@ -4112,15 +4312,15 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             lin_place_fields=final2d.values,
             bin_edges=bin_edges,
             sort_map=sort_map_1d,
-            list_neurons=id_neurons1d,
         )
 
-        ordered2d[
-            :,
-            ~self.get_allowed_mask_for_bin_size(
-                ordered2d.shape[1], ordered2d.shape[2]
-            ).T,
-        ] = np.nan
+        allowed = self.get_allowed_mask_for_bin_size(
+            ordered2d.shape[1], ordered2d.shape[2]
+        ).T
+        smoothed = np.empty_like(ordered2d)
+        for i in range(ordered2d.shape[0]):
+            smoothed[i] = topological_smooth(ordered2d[i], allowed, 1)
+        ordered2d = smoothed
 
         positions = TsdFrame(
             t=self.DataHelper.fullBehavior["positionTime"].flatten(),
@@ -4138,47 +4338,178 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         positions = positions.restrict(ep)
         extent = (0, 1, 0, 1)
 
-        self.spikeData = self.DataHelper.get_spike_data()
-
-        for i in range(n):
-            ax_top = fig.add_subplot(2, n, i + 1)
+        real_neuron_ids = list(spike_data.keys())
+        max_neurons = min(n, len(real_neuron_ids))
+        real_max = np.ceil(max_neurons / 2).astype(int)
+        for i in range(real_max):
+            # --- TOP ROW ---
+            ax_top = fig.add_subplot(2, real_max, i + 1)
             tc_2d = ordered2d[i].T
             tc_2d = (tc_2d - np.nanmin(tc_2d)) / (
                 np.nanmax(tc_2d) - np.nanmin(tc_2d) + 1e-8
             )
-            ax_top.imshow(tc_2d, aspect="auto", origin="lower", extent=extent)
-            spike_pos = (
-                self.spikeData[id_neurons1d[sort_map_1d][i]]
-                .restrict(ep)
-                .value_from(positions)
-            )
+            ax_top.imshow(tc_2d, aspect="auto", origin="lower", extent=extent, zorder=1)
+
+            # # Map positional index to actual dictionary key
+            # pos_idx_top = id_neurons1d[sort_map_1d][i]
+            # real_id_top = real_neuron_ids[pos_idx_top]
+
+            real_id_top = id_neurons1d[sort_map_1d][i]
+
+            spike_pos = spike_data[real_id_top].restrict(ep).value_from(positions)
             ax_top.scatter(
-                spike_pos[:, 0], spike_pos[:, 1], s=2, alpha=0.2, marker="+", c="red"
+                spike_pos[:, 0],
+                spike_pos[:, 1],
+                s=2,
+                alpha=0.2,
+                marker="+",
+                c="red",
+                zorder=2,
             )
+            try:
+                basic_neuron_info = self.DataHelper.basicNeuronInfo
+                field = np.array(
+                    basic_neuron_info["PlaceCells"]
+                    .get("stats")[real_id_top]
+                    .get("field")
+                ).astype(float)
+
+                if real_id_top in extracted_fields:
+                    field = extracted_fields[real_id_top]
+                    print(f"Using extracted field for neuron {real_id_top}")
+                else:
+                    print(
+                        f"No extracted field for neuron {real_id_top}, using basic neuron info"
+                    )
+                    print(extracted_fields.keys())
+
+                if field is not None:
+                    if len(field.shape) == 2:
+                        # Copy and convert to float to safely assign np.nan
+                        f = field.astype(float).copy()
+                        if (
+                            np.nanmax(f) == np.nanmin(f)
+                            or np.all(f == 1)
+                            or np.all(f == 0)
+                        ):
+                            f = np.full_like(
+                                f, np.nan
+                            )  # Set all values to NaN if uniform
+                        f[f <= 0] = np.nan
+                        ax_top.imshow(
+                            f,
+                            aspect="auto",
+                            origin="lower",
+                            extent=extent,
+                            alpha=0.4,
+                            zorder=1.5,
+                        )
+                    else:
+                        for f_orig in field:
+                            f = f_orig.astype(float).copy()
+                            if (
+                                np.nanmax(f) == np.nanmin(f)
+                                or np.all(f == 1)
+                                or np.all(f == 0)
+                            ):
+                                f = np.full_like(
+                                    f, np.nan
+                                )  # Set all values to NaN if uniform
+                            f[f <= 0] = np.nan
+                            ax_top.imshow(
+                                f,
+                                aspect="auto",
+                                origin="lower",
+                                extent=extent,
+                                alpha=0.4,
+                                zorder=1.5,
+                            )
+            except Exception as e:
+                warn(f"Failed to retrieve basic neuron info for Top {i + 1}: {e}")
             ax_top.set_xlabel("X")
             ax_top.set_ylabel("Y")
-            ax_top.set_title(f"Neu. {id_neurons1d[sort_map_1d][i]} - Top {i + 1}")
+            ax_top.set_title(f"Neu. {real_id_top} - Top {i + 1}")
 
-            ax_bot = fig.add_subplot(2, n, n + i + 1)
+            # --- BOTTOM ROW ---
+            ax_bot = fig.add_subplot(2, real_max, 2 * real_max - i)
             tc_2d = ordered2d[-(i + 1)].T
             tc_2d = (tc_2d - np.nanmin(tc_2d)) / (
                 np.nanmax(tc_2d) - np.nanmin(tc_2d) + 1e-8
             )
-            ax_bot.imshow(tc_2d, aspect="auto", origin="lower", extent=extent)
+            ax_bot.imshow(tc_2d, aspect="auto", origin="lower", extent=extent, zorder=1)
 
-            spike_pos = (
-                self.spikeData[id_neurons1d[sort_map_1d][-(i + 1)]]
-                .restrict(ep)
-                .value_from(positions)
-            )
+            # Map positional index to actual dictionary key
+            # pos_idx_bot = id_neurons1d[sort_map_1d][-(i + 1)]
+            # real_id_bot = real_neuron_ids[pos_idx_bot]
+
+            real_id_bot = id_neurons1d[sort_map_1d][-(i + 1)]
+
+            spike_pos = spike_data[real_id_bot].restrict(ep).value_from(positions)
             ax_bot.scatter(
-                spike_pos[:, 0], spike_pos[:, 1], s=2, alpha=0.2, marker="+", c="red"
+                spike_pos[:, 0],
+                spike_pos[:, 1],
+                s=2,
+                alpha=0.2,
+                marker="+",
+                c="red",
+                zorder=2,
             )
+
+            try:
+                basic_neuron_info = self.DataHelper.basicNeuronInfo
+                field = np.array(
+                    basic_neuron_info["PlaceCells"]
+                    .get("stats")[real_id_bot]
+                    .get("field")
+                ).astype(float)
+
+                field = extracted_fields.get(
+                    int(real_id_bot), field
+                )  # Use extracted field if available
+
+                if field is not None:
+                    if len(field.shape) == 2:
+                        f = field.astype(float).copy()
+                        if (
+                            np.nanmax(f) == np.nanmin(f)
+                            or np.all(f == 1)
+                            or np.all(f == 0)
+                        ):
+                            f = np.full_like(
+                                f, np.nan
+                            )  # Set all values to NaN if uniform
+                        f[f <= 0] = np.nan
+                        ax_bot.imshow(
+                            f,
+                            aspect="auto",
+                            origin="lower",
+                            extent=extent,
+                            alpha=0.4,
+                            zorder=1.5,
+                        )
+                    else:
+                        for f_orig in field:
+                            f = f_orig.astype(float).copy()
+                            if (
+                                np.nanmax(f) == np.nanmin(f)
+                                or np.all(f == 1)
+                                or np.all(f == 0)
+                            ):
+                                f = np.full_like(f, np.nan)
+                            f[f <= 0] = np.nan
+                            ax_bot.imshow(
+                                f,
+                                aspect="auto",
+                                origin="lower",
+                                extent=extent,
+                                alpha=0.4,
+                                zorder=1.5,
+                            )
+            except Exception as e:
+                warn(f"Failed to retrieve basic neuron info for Bottom {i + 1}: {e}")
             ax_bot.set_xlabel("X")
             ax_bot.set_ylabel("Y")
-            ax_bot.set_title(
-                f"Neu. {id_neurons1d[sort_map_1d][-(i + 1)]} - Bottom {i + 1}"
-            )
+            ax_bot.set_title(f"Neu. {real_id_bot} - Bottom {i + 1}")
 
         if title is not None:
             plt.suptitle(title, fontsize=16)
@@ -4188,7 +4519,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         if path is not None:
             plt.savefig(path)
 
-        plt.show()
+        if ax is None:
+            plt.show()
 
     def plot_respi_spectro_during_immobility(
         self, which: str = "freezing", path: Optional[str] = None, **kwargs
@@ -4248,10 +4580,10 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             .intersect(interval_set)
             .intersect(self.DataHelper.freeze_epochs)
         )
-        ripples_tsd = (
-            self.DataHelper.get_ripples_epochs(before=0.07, after=0.07)
-            .intersect(interval_set)
-            .intersect(self.DataHelper.freeze_epochs)
+        ripples_ts = (
+            Ts(self.tRipples)
+            .restrict(interval_set)
+            .restrict(self.DataHelper.freeze_epochs)
         )
 
         # -------------------------------------------------------------------------
@@ -4270,7 +4602,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             return np.searchsorted(reference_timestamps, t_array)
 
         # 2. Map zones to their designated colors
-        zone_color_dict = dict(zip(ZONELABELS, ZONE_COLORS))
+        zone_color_dict = ZONE_COLORS
 
         # 3. Create a 3-panel stacked layout
         fig, (ax_hypno, ax_matrix, ax_bias) = plt.subplots(
@@ -4285,14 +4617,17 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         # PANEL 1: Hypnogram (Zone Epochs mapped to index space)
         # -------------------------------------------------------------------------
         zone_labels = self.DataHelper.ZoneLabels
+        self.DataHelper._compute_zone_epochs()
         y_ticks = np.arange(len(zone_labels))
 
         zone_mapping = {
             "Safe": 1,
             "SafeCenter": 2,
-            "Center": 3,
-            "ShockCenter": 4,
-            "Shock": 5,
+            "SafeFar": 3,
+            "Center": 4,
+            "ShockFar": 5,
+            "ShockCenter": 5,
+            "Shock": 6,
         }
         zone_labels = sorted(zone_labels, key=lambda t: zone_mapping[t])
 
@@ -4393,7 +4728,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             ax_matrix.axvline(stim_idx, linestyle="--", c=ALL_STIMS_COLOR, label="Stim")
             ax_bias.plot(stim_idx, 1.1, "*", c=ALL_STIMS_COLOR, label="Stim")
 
-        for end_time in ripples_tsd.intersect(to_plot_clean.time_support).end:
+        for end_time in ripples_ts.restrict(to_plot_clean.time_support).times():
             ripples_idx = time_to_index(end_time)
             ax_matrix.plot(
                 ripples_idx,
@@ -4524,7 +4859,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
         )
 
         # 4. EXTRACT INTEGER EXPERIMENTAL IDs/INDICES
-        all_indices = np.arange(n_neurons_raw)
+        all_indices = np.array(list(spikes_cond.keys()))
+
         on_ids = all_indices[on_neurons_mask]
         off_ids = all_indices[off_neurons_mask]
         uninfluenced_ids = all_indices[uninfluenced_neurons_mask]
@@ -4546,12 +4882,135 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             "off_neurons_mask": off_neurons_mask,
             "uninfluenced_neurons_mask": uninfluenced_neurons_mask,
             "nan_neurons_mask": nan_neurons_mask,
+            "neuron_ids": all_indices,
             # Integer indices of specific subpopulations
             "on_ids": on_ids,
             "off_ids": off_ids,
             "uninfluenced_ids": uninfluenced_ids,
             "nan_ids": nan_ids,
         }
+
+    def plot_concatenated_freeze_dynamics(
+        self, peth_results: Optional[Dict[str, Any]] = None, **kwargs
+    ):
+        """
+        Concatenates peth_on and peth_off to create a continuous 6-second PETH:
+        [-2 to 0] relative to onset
+        [0 to 2] relative to onset (representing the freeze duration)
+        [0 to 2] relative to offset
+        """
+        if peth_results is None:
+            peth_results = self.compute_freeze_onoff_counts(**kwargs)
+        # 1. Reconstruct time axes (assuming -2.0 to 2.0s based on the shape 81)
+        n_bins = peth_results["mean_on_raw"].shape[0]
+        t_on = np.linspace(-2.0, 2.0, n_bins)
+        t_off = np.linspace(-2.0, 2.0, n_bins)
+
+        # 2. Slice the arrays according to the requested windows
+        mask_pre = t_on <= 0  # -2 to 0 onset
+        mask_during = t_on > 0  # 0 to 2 onset
+        mask_post = t_off > 0  # 0 to 2 offset
+
+        part1 = peth_results["mean_on_raw"][mask_pre, :]
+        part2 = peth_results["mean_on_raw"][mask_during, :]
+        part3 = peth_results["mean_off_raw"][mask_post, :]
+
+        # Concatenate in time (axis 0)
+        concat_raw = np.vstack([part1, part2, part3])
+
+        # Build the continuous time axis for plotting
+        t1 = t_on[mask_pre]
+        t2 = t_on[mask_during]
+        t3 = t_off[mask_post] + 2.0  # Shift offset time by +2s to make it continuous
+        time_concat = np.concatenate([t1, t2, t3])
+
+        # 3. Isolate ON and OFF populations
+        on_traces = concat_raw[:, peth_results["on_neurons_mask"]]
+        off_traces = concat_raw[:, peth_results["off_neurons_mask"]]
+
+        # Calculate population averages & standard errors
+        on_mean = np.nanmean(on_traces, axis=1)
+        on_err = np.nanstd(on_traces, axis=1) / np.sqrt(max(1, on_traces.shape[1]))
+
+        off_mean = np.nanmean(off_traces, axis=1)
+        off_err = np.nanstd(off_traces, axis=1) / np.sqrt(max(1, off_traces.shape[1]))
+
+        # 4. Setup Figure
+        fig, axs = plt.subplots(
+            1, 2, figsize=(15, 5), gridspec_kw={"width_ratios": [1, 1.2]}
+        )
+
+        # --- Panel A: Population Average Traces ---
+        axs[0].plot(
+            time_concat,
+            on_mean,
+            color="crimson",
+            lw=2,
+            label=f"ON Neurons (n={len(peth_results['on_ids'])})",
+        )
+        axs[0].fill_between(
+            time_concat, on_mean - on_err, on_mean + on_err, color="crimson", alpha=0.2
+        )
+
+        axs[0].plot(
+            time_concat,
+            off_mean,
+            color="royalblue",
+            lw=2,
+            label=f"OFF Neurons (n={len(peth_results['off_ids'])})",
+        )
+        axs[0].fill_between(
+            time_concat,
+            off_mean - off_err,
+            off_mean + off_err,
+            color="royalblue",
+            alpha=0.2,
+        )
+
+        # Add visual markers for Onset and Offset
+        axs[0].axvline(0, color="black", linestyle="--", lw=1.5, label="Onset")
+        axs[0].axvline(2, color="black", linestyle=":", lw=1.5, label="Offset")
+        axs[0].axvspan(0, 2, color="gray", alpha=0.1)
+
+        axs[0].set_title("Concatenated PETH (Onset -> Offset)", fontweight="bold")
+        axs[0].set_xlabel("Time (s) [0=Onset, 2=Offset]")
+        axs[0].set_ylabel("Firing Rate (Hz)")
+        axs[0].legend(frameon=False)
+        axs[0].spines[["top", "right"]].set_visible(False)
+
+        # --- Panel B: Z-Scored Heatmap of All Valid Neurons ---
+        valid_sort_idx = [
+            i for i in peth_results["sort_idx"] if peth_results["valid_mask"][i]
+        ]
+        sorted_valid_traces = concat_raw[:, valid_sort_idx].T
+
+        # Z-score each neuron's trace independently
+        z_traces = (
+            sorted_valid_traces - np.mean(sorted_valid_traces, axis=1, keepdims=True)
+        ) / (np.std(sorted_valid_traces, axis=1, keepdims=True) + 1e-9)
+
+        im = axs[1].imshow(
+            z_traces,
+            aspect="auto",
+            origin="lower",
+            cmap="viridis",
+            extent=[time_concat[0], time_concat[-1], 0, len(valid_sort_idx)],
+        )
+
+        axs[1].axvline(0, color="white", linestyle="--", lw=1.5)
+        axs[1].axvline(2, color="white", linestyle=":", lw=1.5)
+
+        axs[1].set_title(
+            f"Z-Scored Firing Rates (Valid n={len(valid_sort_idx)})", fontweight="bold"
+        )
+        axs[1].set_xlabel("Time (s) [0=Onset, 2=Offset]")
+        axs[1].set_ylabel("Neurons (Sorted by activation)")
+
+        cbar = plt.colorbar(im, ax=axs[1], pad=0.02)
+        cbar.set_label("Z-score", rotation=270, labelpad=15)
+
+        plt.tight_layout()
+        plt.show()
 
     def compute_event_onoff_counts(
         self,
@@ -4584,9 +5043,7 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
 
         # --- SINGLE POINT EVENT EXTRACTION ---
         if around == "ripples":
-            event_ts = Ts(
-                self.DataHelper.get_ripples_epochs(before=0.0, after=0.07).start
-            ).restrict(cond_epoch)
+            event_ts = Ts(self.tRipples).restrict(cond_epoch)
         elif around == "stims":
             event_ts = Ts(self.DataHelper.get_stim_epochs().start).restrict(cond_epoch)
         else:
@@ -4677,8 +5134,8 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             & (~delayed_on_neurons_mask)
         )
 
-        # --- EXTRACT ID INTEGER LISTS ---
-        all_indices = np.arange(n_neurons_raw)
+        all_indices = np.array(list(spikes_cond.keys()))
+
         on_ids = all_indices[on_neurons_mask]
         off_ids = all_indices[off_neurons_mask]
         delayed_on_ids = all_indices[delayed_on_neurons_mask]
@@ -4707,6 +5164,150 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             "uninfluenced_ids": uninfluenced_ids,
             "nan_ids": nan_ids,
         }
+
+    def plot_event_onoff_dynamics(
+        self, peth_results: Optional[Dict[str, Any]] = None, **kwargs
+    ):
+        """
+        Takes the dictionary output from compute_event_onoff_counts
+        and generates a 2-panel population summary.
+        """
+        if peth_results is None:
+            peth_results = self.compute_event_onoff_counts(**kwargs)
+
+        event_name = kwargs.get(
+            "around", kwargs.get("event_name", "ripples")
+        ).capitalize()
+
+        # 1. Reconstruct the time axis
+        mean_event = peth_results["mean_event_raw"]
+        time_axis = peth_results["peth_event"].times()
+
+        # 2. Isolate ON, OFF, and Delayed populations
+        on_traces = mean_event[:, peth_results["on_neurons_mask"]]
+        off_traces = mean_event[:, peth_results["off_neurons_mask"]]
+        delayed_traces = mean_event[:, peth_results["delayed_on_neurons_mask"]]
+
+        # Calculate population averages & standard errors (ignoring NaNs)
+        on_mean = (
+            np.nanmean(on_traces, axis=1)
+            if on_traces.shape[1] > 0
+            else np.zeros_like(time_axis)
+        )
+        on_err = np.nanstd(on_traces, axis=1) / np.sqrt(max(1, on_traces.shape[1]))
+
+        off_mean = (
+            np.nanmean(off_traces, axis=1)
+            if off_traces.shape[1] > 0
+            else np.zeros_like(time_axis)
+        )
+        off_err = np.nanstd(off_traces, axis=1) / np.sqrt(max(1, off_traces.shape[1]))
+
+        delayed_mean = (
+            np.nanmean(delayed_traces, axis=1)
+            if delayed_traces.shape[1] > 0
+            else np.zeros_like(time_axis)
+        )
+        delayed_err = np.nanstd(delayed_traces, axis=1) / np.sqrt(
+            max(1, delayed_traces.shape[1])
+        )
+
+        # 3. Setup Figure
+        fig, axs = plt.subplots(
+            1, 2, figsize=(15, 5), gridspec_kw={"width_ratios": [1, 1.2]}
+        )
+
+        # --- Panel A: Population Average Traces ---
+        axs[0].plot(
+            time_axis,
+            on_mean,
+            color="crimson",
+            lw=2,
+            label=f"ON Neurons (n={len(peth_results['on_ids'])})",
+        )
+        axs[0].fill_between(
+            time_axis, on_mean - on_err, on_mean + on_err, color="crimson", alpha=0.2
+        )
+
+        axs[0].plot(
+            time_axis,
+            off_mean,
+            color="royalblue",
+            lw=2,
+            label=f"OFF Neurons (n={len(peth_results['off_ids'])})",
+        )
+        axs[0].fill_between(
+            time_axis,
+            off_mean - off_err,
+            off_mean + off_err,
+            color="royalblue",
+            alpha=0.2,
+        )
+
+        if len(peth_results["delayed_on_ids"]) > 0:
+            axs[0].plot(
+                time_axis,
+                delayed_mean,
+                color="darkorange",
+                lw=2,
+                linestyle="--",
+                label=f"Delayed ON (n={len(peth_results['delayed_on_ids'])})",
+            )
+            axs[0].fill_between(
+                time_axis,
+                delayed_mean - delayed_err,
+                delayed_mean + delayed_err,
+                color="darkorange",
+                alpha=0.2,
+            )
+
+        axs[0].axvline(
+            0,
+            color="black",
+            linestyle="--",
+            lw=1.5,
+            alpha=0.8,
+            label=f"{event_name} Onset",
+        )
+
+        axs[0].set_title(f"Population Average around {event_name}", fontweight="bold")
+        axs[0].set_xlabel(f"Time from {event_name} (s)")
+        axs[0].set_ylabel("Firing Rate (Hz)")
+        axs[0].legend(frameon=False)
+        axs[0].spines[["top", "right"]].set_visible(False)
+
+        # --- Panel B: Z-Scored Heatmap of All Valid Neurons ---
+        valid_sort_idx = [
+            i for i in peth_results["sort_idx"] if peth_results["valid_mask"][i]
+        ]
+        sorted_valid_traces = mean_event[:, valid_sort_idx].T
+
+        # Z-score each neuron's trace independently
+        z_traces = (
+            sorted_valid_traces - np.mean(sorted_valid_traces, axis=1, keepdims=True)
+        ) / (np.std(sorted_valid_traces, axis=1, keepdims=True) + 1e-9)
+
+        im = axs[1].imshow(
+            z_traces,
+            aspect="auto",
+            origin="lower",
+            cmap="viridis",
+            extent=[time_axis[0], time_axis[-1], 0, len(valid_sort_idx)],
+        )
+
+        axs[1].axvline(0, color="white", linestyle="--", lw=1.5, alpha=0.8)
+
+        axs[1].set_title(
+            f"Z-Scored Firing Rates (Valid n={len(valid_sort_idx)})", fontweight="bold"
+        )
+        axs[1].set_xlabel(f"Time from {event_name} (s)")
+        axs[1].set_ylabel("Neurons (Sorted by activation)")
+
+        cbar = plt.colorbar(im, ax=axs[1], pad=0.02)
+        cbar.set_label("Z-score", rotation=270, labelpad=15)
+
+        plt.tight_layout()
+        plt.show()
 
     def add_sleep_scoring(self, force: bool = False) -> Dict[str, Any]:
         if (
@@ -4769,6 +5370,680 @@ class Mouse_Results(Params, PaperFigures, SpatialConstraintsMixin):
             winMS=winMS,
             model_metric_key=model_metric_key,
         )
+
+    def plot_reactivation_id(
+        self,
+        rs_metric="rate",
+        dir: Optional[str] = None,
+        plot_core_cells: bool = False,
+        use_pc_only: bool = False,
+        **kwargs,
+    ):
+        # --- 1. Compute Reactivations ---
+        session_key = f"M{self.mouse_name}{self.manipe}_{self.manipe}"
+        interval_minutes = kwargs.pop("interval_minutes", 75)
+        n_bins_2d = kwargs.pop("n_bins_2d", 20)
+        threshold_val = kwargs.pop("threshold_val", None)
+        threshold_sd = kwargs.pop("threshold_sd", DEFAULT_THRESHOLD_SD)
+
+        winMS = kwargs.pop("winMS", 30)
+        match_winMS = kwargs.pop("match_winMS", 100)
+
+        df = kwargs.pop("df", self.convert_to_df(redo=kwargs.pop("redo", False))).copy()
+        if "results" not in df.columns:
+            df["results"] = self
+
+        # Template 1: Wake/Conditioning
+        try:
+            react_cond = AssemblyReactivationPipeline().compute_assembly_reactivation(
+                df,
+                template_period="cond",
+                subtask="ripples",
+                winMS=winMS,
+                match_winMS=match_winMS,
+                use_pc_only=use_pc_only,
+                **kwargs,
+            )[session_key]
+        except KeyError:
+            warn(
+                f"Session key {session_key} not found in reactivation results. Returning..."
+            )
+            return
+
+        # Template 2: Sleep Ripples
+        react_sleep = AssemblyReactivationPipeline().compute_assembly_reactivation(
+            df,
+            template_period="post_sleep",
+            subtask="ripples+sws",
+            winMS=winMS,
+            match_winMS=match_winMS,
+            use_pc_only=use_pc_only,
+            interval_minutes=interval_minutes,
+            **kwargs,
+        )[session_key]
+
+        # --- 2. Prep Epochs & Data ---
+        hab_pre_ep = self.hab.union(self.full_pre).union(self.pre).union(self.cond)
+        ep_sel_pre = react_cond["epochs"]["pre_sleep"]
+        ep_sel_post = react_cond["epochs"]["post_sleep"].intersect(
+            self.DataHelper.get_sws_epochs()
+        )
+
+        pos_tsd = TsdFrame(
+            self.DataHelper.fullBehavior["positionTime"].flatten(),
+            self.DataHelper.fullBehavior["Positions"][:, :2],
+        )
+
+        # Active vs All Epochs
+        t = self.DataHelper.fullBehavior["positionTime"].flatten()
+        d = self.DataHelper.fullBehavior["Speed"].flatten()
+        if t.shape[0] == d.shape[0] + 1:
+            t = t[1:]  # Align time and speed arrays if needed
+
+        speed_tsd = TsdFrame(t=t, d=d)
+        speed_df = speed_tsd.as_dataframe()
+        rolling_median = speed_df.rolling(window=5, center=True, min_periods=1).median()
+        smoothed_speed = Tsd(
+            rolling_median.index.values,
+            rolling_median.values.flatten(),
+            time_support=speed_tsd.time_support,
+        )
+        mov_epochs = (
+            smoothed_speed.threshold(3, "aboveequal")
+            .time_support.merge_close_intervals(0.2)
+            .drop_short_intervals(1)
+        )
+        freeze_epochs = self.DataHelper.get_freeze_epochs().intersect(hab_pre_ep)
+        ep_no_immobility = hab_pre_ep.intersect(mov_epochs)
+        ep_immobility = hab_pre_ep.set_diff(mov_epochs)
+        target_eps = [ep_no_immobility, ep_immobility]
+        epoch_labels = ["Active", "Immobile"]
+
+        allowed_mask = self.get_allowed_mask_for_bin_size(n_bins_2d, n_bins_2d)
+
+        # --- 3. Evaluate and Sort Assemblies ---
+        top_cond_rs = get_assemblies(
+            react_cond,
+            ep_sel_pre,
+            ep_sel_post,
+            rs_metric,
+            threshold_val,
+            threshold_sd,
+            sort_by="rs",
+        )
+        top_sleep_rs = get_assemblies(
+            react_sleep,
+            ep_sel_pre,
+            ep_sel_post,
+            rs_metric,
+            threshold_val,
+            threshold_sd,
+            sort_by="rs",
+        )
+        first_cond_var = get_assemblies(
+            react_cond,
+            ep_sel_pre,
+            ep_sel_post,
+            rs_metric,
+            threshold_val,
+            threshold_sd,
+            sort_by="variance",
+        )
+        first_sleep_var = get_assemblies(
+            react_sleep,
+            ep_sel_pre,
+            ep_sel_post,
+            rs_metric,
+            threshold_val,
+            threshold_sd,
+            sort_by="variance",
+        )
+
+        plot_configs = [
+            (
+                "Cond SWRs\n" + r"(Top $\mathbf{\Delta RS = post - pre}$)",
+                top_cond_rs,
+                react_cond,
+                0,
+            ),
+            (
+                "Sleep SWRs\n" + r"(Top $\mathbf{\Delta RS = post - pre}$)",
+                top_sleep_rs,
+                react_sleep,
+                1,
+            ),
+            (
+                "Cond SWRs\n" + r"$(\mathbf{\% Explained Var})$",
+                first_cond_var,
+                react_cond,
+                2,
+            ),
+            (
+                "Sleep SWRs\n" + r"$(\mathbf{\% Explained Var})$",
+                first_sleep_var,
+                react_sleep,
+                3,
+            ),
+        ]
+
+        # =====================================================================
+        # OPTION A: PLOT INDIVIDUAL CORE CELL PLACE FIELDS
+        # =====================================================================
+        if plot_core_cells:
+            spike_data = self.DataHelper.get_spike_data()
+            is_pc = {k: True for k in spike_data.keys()}
+
+            if use_pc_only:
+                print(
+                    "Using only putative pyramidal cells for core cell place field plots."
+                )
+                neuron_classif = self.DataHelper.get_neuron_classifications()
+                if isinstance(neuron_classif, dict):
+                    is_pc = {k: ("PC" in str(v)) for k, v in neuron_classif.items()}
+                else:
+                    is_pc = {
+                        k: ("PC" in str(v))
+                        for k, v in zip(spike_data.keys(), neuron_classif)
+                    }
+
+            # Gather core cells for Top 3 Wake & Top 3 Sleep by RS (Rows 0 and 1 only to avoid gigantic plots)
+            core_configs = [plot_configs[0], plot_configs[1]]
+            all_assemblies_to_plot = []
+            max_cells = 0
+
+            for condition_name, assemblies, react_dict, _ in core_configs:
+                cell_ids = react_dict.get("cell_ids", list(spike_data.keys()))
+                all_weights = react_dict["eigenvectors"]
+
+                for rank, (pc_idx, delta_rs, rs_tsd) in enumerate(assemblies[:3]):
+                    w = all_weights[:, pc_idx].copy()
+                    if np.abs(np.min(w)) > np.max(w):
+                        w = -w
+
+                    th_w = 1.0 / np.sqrt(max(len(w), 1))
+                    core_indices = np.where(w > th_w)[0]
+
+                    valid_core = []
+                    for idx in core_indices:
+                        c_id = cell_ids[idx]
+                        if is_pc.get(c_id, False):
+                            valid_core.append((c_id, w[idx]))
+
+                    valid_core.sort(key=lambda x: x[1], reverse=True)  # Sort by weight
+                    max_cells = max(max_cells, len(valid_core))
+
+                    all_assemblies_to_plot.append(
+                        {
+                            "cond_name": condition_name,
+                            "rank": rank + 1,
+                            "pc_idx": pc_idx,
+                            "core_cells": valid_core,
+                        }
+                    )
+
+            if max_cells == 0:
+                print(
+                    "No core cells found matching the criteria (try use_pc_only=False)."
+                )
+                return
+
+            n_rows = len(all_assemblies_to_plot)
+            fig, axes = plt.subplots(
+                n_rows, max_cells, figsize=(3.5 * max_cells, 3.5 * n_rows)
+            )
+            if n_rows == 1:
+                axes = np.array([axes])
+            if max_cells == 1:
+                axes = axes.reshape(-1, 1)
+
+            fig.suptitle(
+                f"M{self.mouse_name} {self.manipe} - Core Cell Place Fields\n(use_pc_only={use_pc_only})",
+                fontsize=16,
+                fontweight="bold",
+            )
+
+            # Compute Place Fields on Active Epochs Only
+            target_ep = ep_no_immobility
+
+            for r, asm_info in enumerate(all_assemblies_to_plot):
+                core_cells = asm_info["core_cells"]
+                for c in range(max_cells):
+                    ax = axes[r, c]
+                    if c < len(core_cells):
+                        c_id, weight = core_cells[c]
+                        spikes = TsGroup({c_id: spike_data[c_id]})
+
+                        tc_2d = compute_tuning_curves(
+                            data=spikes,
+                            features=pos_tsd,
+                            epochs=target_ep,
+                            bins=n_bins_2d,
+                            range=[(0, 1), (0, 1)],
+                        )
+                        tc_2d = tc_2d.copy()
+                        tc_2d.values = gaussian_filter_nan(
+                            tc_2d.values, sigma=(0, 1, 1)
+                        )
+
+                        rate_map = tc_2d.values[0].T
+                        rate_map[~allowed_mask] = np.nan
+
+                        im = ax.imshow(
+                            rate_map,
+                            origin="lower",
+                            extent=[0, 1, 0, 1],
+                            cmap="cmc.batlow",
+                        )
+                        ax.set_title(f"Cell {c_id} (W={weight:.2f})", fontsize=10)
+                        ax.set_xticks([])
+                        ax.set_yticks([])
+
+                        if c == 0:
+                            ax.set_ylabel(
+                                f"{asm_info['cond_name']} #{asm_info['rank']}\n(PC {asm_info['pc_idx']})",
+                                fontweight="bold",
+                            )
+                    else:
+                        ax.axis("off")
+
+        # =====================================================================
+        # OPTION B: STANDARD REACTIVATION ID CARD (Assembly Rate Maps)
+        # =====================================================================
+        else:
+            n_neurons = react_cond["eigenvectors"].shape[0]
+
+            fig = plt.figure(figsize=(24, 22))
+            fig.suptitle(
+                f"M{self.mouse_name} {self.manipe} ID Card and RS\n(N = {n_neurons} Identifed Neurons)",
+                fontsize=16,
+                fontweight="bold",
+            )
+            gs = fig.add_gridspec(10, 5, height_ratios=[3, 3, 2, 3, 1, 1, 3, 3, 3, 3])
+
+            axs_behav = gs[:2, :].subgridspec(2, 5).subplots()
+            self.summary_behavior(self.DataHelper, axs=axs_behav, show=False)
+
+            axs_freeze = gs[3:5, :].subgridspec(2, 5).subplots()
+            self.summary_freezing(self.DataHelper, axs=axs_freeze, show=False)
+
+            axs_maps = gs[6:, :].subgridspec(4, 8, hspace=0.6, wspace=0.3).subplots()
+
+            for condition_name, assemblies, react_dict, row_idx in plot_configs:
+                maps_for_averaging = {0: [], 1: []}
+
+                axs_maps[row_idx, 0].set_ylabel(
+                    condition_name,
+                    fontsize=9,
+                    fontweight="bold",
+                    rotation=0,
+                    ha="right",
+                    va="center",
+                    labelpad=10,
+                )
+
+                for rank, (pc_idx, delta_rs, rs_tsd) in enumerate(assemblies[:3]):
+                    base_tsd_for_th = rs_tsd.restrict(
+                        react_dict["epochs"].get("pre_sleep", ep_sel_pre)
+                    )
+                    benchenane_th = np.nanmean(
+                        base_tsd_for_th.values
+                    ) + threshold_sd * np.nanstd(base_tsd_for_th.values)
+
+                    for col_offset, (ep_label, target_ep) in enumerate(
+                        zip(epoch_labels, target_eps)
+                    ):
+                        ax_idx = rank * 2 + col_offset
+                        ax = axs_maps[row_idx, ax_idx]
+                        rs_target = rs_tsd.restrict(target_ep)
+
+                        current_map = compute_and_plot_spatial_map(
+                            rs_target,
+                            pos_tsd,
+                            target_ep,
+                            ax,
+                            benchenane_th,
+                            n_bins_2d,
+                            allowed_mask,
+                        )
+                        maps_for_averaging[col_offset].append(current_map)
+                        ep_bold = ep_label.replace(" ", r"\ ")
+                        ax.set_title(
+                            f"{condition_name} - #{rank + 1} - $\\mathbf{{{ep_bold}}}$",
+                            fontsize=8,
+                            pad=4,
+                        )
+
+                for col_offset, ep_label in enumerate(epoch_labels):
+                    ax_avg_idx = 3 * 2 + col_offset
+                    ax_avg = axs_maps[row_idx, ax_avg_idx]
+
+                    if len(maps_for_averaging[col_offset]) > 0:
+                        mean_map = np.nanmean(maps_for_averaging[col_offset], axis=0)
+                        mean_map[~allowed_mask] = np.nan
+                        ax_avg.imshow(
+                            mean_map,
+                            origin="lower",
+                            extent=[0, 1, 0, 1],
+                            cmap="cmc.batlow",
+                        )
+
+                    ax_avg.set_xticks([])
+                    ax_avg.set_yticks([])
+                    ax_avg.set_title(
+                        f"{condition_name}\nMEAN {ep_label}",
+                        fontsize=10,
+                        fontweight="bold",
+                        color="darkred",
+                    )
+
+        # Save and Show (Common for both options)
+        if dir is not None:
+            suffix = "_CoreCells" if plot_core_cells else ""
+            suffix = f"{suffix}_PCOnly" if use_pc_only else suffix
+            filename = f"M{self.mouse_name}{self.manipe}_RS_ID_{rs_metric}{suffix}"
+            plt.savefig(os.path.join(dir, filename + ".png"), dpi=300)
+            plt.savefig(os.path.join(dir, filename + ".svg"), dpi=300)
+
+        plt.show()
+
+    def compare_wake_sleep_swrs(
+        self,
+        winMS: int = 30,
+        match_winMS: int = 100,
+        interval_minutes: int = 75,
+        use_pc_only: bool = False,
+        threshold_sd: float = 3.0,
+        sim_threshold: float = 0.6,
+        plot: bool = False,
+        n_bins_2d: int = 20,
+        **kwargs,
+    ):
+        """Compare Wake (cond) vs. Sleep (post_sleep) SWR assemblies on content, rate, and space."""
+        session_key = f"M{self.mouse_name}{self.manipe}_{self.manipe}"
+        df = kwargs.pop("df", self.convert_to_df(redo=False)).copy()
+        if "results" not in df.columns:
+            df["results"] = self
+
+        # 1. Compute both templates with identical cell filtering
+        pipeline = AssemblyReactivationPipeline()
+        react_wake = pipeline.compute_assembly_reactivation(
+            df,
+            template_period="cond",
+            subtask="ripples",
+            winMS=winMS,
+            match_winMS=match_winMS,
+            use_pc_only=use_pc_only,
+            **kwargs,
+        )[session_key]
+
+        react_sleep = pipeline.compute_assembly_reactivation(
+            df,
+            template_period="post_sleep",
+            subtask="ripples+sws",
+            winMS=winMS,
+            match_winMS=match_winMS,
+            interval_minutes=interval_minutes,
+            use_pc_only=use_pc_only,  # <-- keep identical to react_wake
+            **kwargs,
+        )[session_key]
+
+        # Align neurons in case cell_ids differ in order
+        common_cells = [
+            c for c in react_wake["cell_ids"] if c in react_sleep["cell_ids"]
+        ]
+        idx_w = [react_wake["cell_ids"].index(c) for c in common_cells]
+        idx_s = [react_sleep["cell_ids"].index(c) for c in common_cells]
+
+        W_wake = react_wake["weights"][idx_w, :]  # (N_neurons, k_wake)
+        W_sleep = react_sleep["weights"][idx_s, :]  # (N_neurons, k_sleep)
+
+        # =========================================================================
+        # 1. CONTENT: Subspace CCA (Principal Angles) & Assembly Matching
+        # =========================================================================
+        # Orthonormalize bases (ICA weights aren't strictly orthogonal)
+        U_wake = orth(W_wake)
+        U_sleep = orth(W_sleep)
+
+        # SVD of U_wake.T @ U_sleep gives canonical correlations (cosines of principal angles)
+        A, cos_angles, Bt = np.linalg.svd(U_wake.T @ U_sleep, full_matrices=False)
+        shared_basis_wake = U_wake @ A  # Aligned canonical vectors in wake subspace
+        shared_basis_sleep = (
+            U_sleep @ Bt.T
+        )  # Aligned canonical vectors in sleep subspace
+
+        # Pairwise cosine similarity between individual ICA assemblies
+        W_wake_norm = W_wake / (np.linalg.norm(W_wake, axis=0, keepdims=True) + 1e-12)
+        W_sleep_norm = W_sleep / (
+            np.linalg.norm(W_sleep, axis=0, keepdims=True) + 1e-12
+        )
+        sim_matrix = np.abs(W_wake_norm.T @ W_sleep_norm)
+
+        # Optimal 1-to-1 matching (Hungarian algorithm)
+        row_ind, col_ind = linear_sum_assignment(-sim_matrix)
+        shared_pairs = [
+            (r, c, sim_matrix[r, c])
+            for r, c in zip(row_ind, col_ind)
+            if sim_matrix[r, c] >= sim_threshold
+        ]
+        matched_w = {r for r, _, _ in shared_pairs}
+        matched_s = {c for _, c, _ in shared_pairs}
+        wake_only_idx = [i for i in range(W_wake.shape[1]) if i not in matched_w]
+        sleep_only_idx = [j for j in range(W_sleep.shape[1]) if j not in matched_s]
+
+        # =========================================================================
+        # 2. RATE: Cross-Condition Reactivation Rate During SWRs
+        # =========================================================================
+        ep_pre = react_wake["epochs"]["pre_sleep_sws"]
+        ep_wake_swr = react_wake["epochs"]["cond_ripples"]
+        ep_sleep_swr = react_wake["epochs"]["post_sleep_sws"].intersect(
+            react_wake["epochs"]["ripples"]
+        )
+
+        def _compute_swr_rate(rs_tsd, ep_target, ep_baseline):
+            base_vals = rs_tsd.restrict(ep_baseline).values
+            th = np.nanmean(base_vals) + threshold_sd * np.nanstd(base_vals)
+            target_vals = rs_tsd.restrict(ep_target).values
+            if len(target_vals) == 0:
+                return np.nan
+            # Fraction of SWR bins exceeding threshold (or convert to events/min)
+            return float(np.mean(target_vals > th))
+
+        rates = {"wake_templates": {}, "sleep_templates": {}}
+        for i, rs_tsd in react_wake["rs"].items():
+            rates["wake_templates"][i] = {
+                "in_wake_swr": _compute_swr_rate(rs_tsd, ep_wake_swr, ep_pre),
+                "in_sleep_swr": _compute_swr_rate(rs_tsd, ep_sleep_swr, ep_pre),
+                "category": "shared" if i in matched_w else "wake_only",
+            }
+        for j, rs_tsd in react_sleep["rs"].items():
+            rates["sleep_templates"][j] = {
+                "in_wake_swr": _compute_swr_rate(rs_tsd, ep_wake_swr, ep_pre),
+                "in_sleep_swr": _compute_swr_rate(rs_tsd, ep_sleep_swr, ep_pre),
+                "category": "shared" if j in matched_s else "sleep_only",
+            }
+        # =========================================================================
+        # 3. SPATIAL LOCATION: Compare Maps of Shared vs. Wake-Only vs. Sleep-Only
+        # =========================================================================
+        spatial_corrs = []
+        mean_maps = {}
+
+        if plot:
+            # Prep position and behavioral epochs (same as plot_reactivation_id)
+            hab_pre_ep = self.hab.union(self.full_pre).union(self.pre).union(self.cond)
+            pos_tsd = TsdFrame(
+                self.DataHelper.fullBehavior["positionTime"].flatten(),
+                self.DataHelper.fullBehavior["Positions"][:, :2],
+            )
+
+            t = self.DataHelper.fullBehavior["positionTime"].flatten()
+            d = self.DataHelper.fullBehavior["Speed"].flatten()
+            if t.shape[0] == d.shape[0] + 1:
+                t = t[1:]
+            speed_tsd = TsdFrame(t=t, d=d)
+            rolling_median = (
+                speed_tsd.as_dataframe()
+                .rolling(window=5, center=True, min_periods=1)
+                .median()
+            )
+            smoothed_speed = Tsd(
+                rolling_median.index.values,
+                rolling_median.values.flatten(),
+                time_support=speed_tsd.time_support,
+            )
+            mov_epochs = (
+                smoothed_speed.threshold(3, "aboveequal")
+                .time_support.merge_close_intervals(0.2)
+                .drop_short_intervals(1)
+            )
+            ep_active = hab_pre_ep.intersect(mov_epochs)
+            ep_freeze = self.DataHelper.get_freeze_epochs().intersect(hab_pre_ep)
+            ep_immobile = hab_pre_ep.set_diff(mov_epochs)
+            target_eps = {"Active": ep_active, "Immobile": ep_immobile}
+            allowed_mask = self.get_allowed_mask_for_bin_size(n_bins_2d, n_bins_2d)
+
+            # Helper to compute a map using your existing function without cluttering the final figure
+            def _get_map(rs_tsd, target_ep):
+                base_vals = rs_tsd.restrict(ep_pre).values
+                th = np.nanmean(base_vals) + threshold_sd * np.nanstd(base_vals)
+                fig_tmp, ax_tmp = plt.subplots()
+                rate_map = compute_and_plot_spatial_map(
+                    rs_tsd.restrict(target_ep),
+                    pos_tsd,
+                    target_ep,
+                    ax_tmp,
+                    th,
+                    n_bins_2d,
+                    allowed_mask,
+                )
+                plt.close(fig_tmp)
+                return rate_map
+
+            def _map_corr(m1, m2):
+                valid = allowed_mask & ~np.isnan(m1) & ~np.isnan(m2)
+                if (
+                    np.sum(valid) < 5
+                    or np.std(m1[valid]) == 0
+                    or np.std(m2[valid]) == 0
+                ):
+                    return np.nan
+                return float(pearsonr(m1[valid], m2[valid])[0])
+
+            # Compute maps for each group
+            groups = {
+                "Shared (Wake)": [(react_wake["rs"][i], i) for i in matched_w],
+                "Shared (Sleep)": [(react_sleep["rs"][j], j) for j in matched_s],
+                "Wake-Only": [(react_wake["rs"][i], i) for i in wake_only_idx],
+                "Sleep-Only": [(react_sleep["rs"][j], j) for j in sleep_only_idx],
+            }
+
+            raw_maps = {g: {ep: [] for ep in target_eps} for g in groups}
+            for g_name, items in groups.items():
+                for ep_name, ep in target_eps.items():
+                    for rs_tsd, _ in items:
+                        raw_maps[g_name][ep_name].append(_get_map(rs_tsd, ep))
+                    if len(raw_maps[g_name][ep_name]) > 0:
+                        m_avg = np.nanmean(raw_maps[g_name][ep_name], axis=0)
+                        m_avg[~allowed_mask] = np.nan
+                    else:
+                        m_avg = np.full((n_bins_2d, n_bins_2d), np.nan)
+                    mean_maps.setdefault(g_name, {})[ep_name] = m_avg
+
+            # 2D Pearson correlation for each matched (Wake, Sleep) pair
+            for k, (w_idx, s_idx, w_sim) in enumerate(shared_pairs):
+                r_act = _map_corr(
+                    raw_maps["Shared (Wake)"]["Active"][k],
+                    raw_maps["Shared (Sleep)"]["Active"][k],
+                )
+                r_frz = _map_corr(
+                    raw_maps["Shared (Wake)"]["Immobile"][k],
+                    raw_maps["Shared (Sleep)"]["Immobile"][k],
+                )
+                spatial_corrs.append(
+                    {
+                        "wake_idx": w_idx,
+                        "sleep_idx": s_idx,
+                        "weight_sim": w_sim,
+                        "r_active": r_act,
+                        "r_freezing": r_frz,
+                    }
+                )
+
+            # --- Build Summary Figure ---
+            fig = plt.figure(figsize=(16, 9))
+            fig.suptitle(
+                f"M{self.mouse_name} {self.manipe} — Wake vs. Sleep SWR Comparison",
+                fontsize=14,
+                fontweight="bold",
+            )
+            gs = fig.add_gridspec(
+                3, 4, height_ratios=[1.1, 1, 1], hspace=0.45, wspace=0.3
+            )
+
+            # Row 0: Similarity Matrix & Canonical Correlations
+            ax_sim = fig.add_subplot(gs[0, :2])
+            im_sim = ax_sim.imshow(
+                sim_matrix, vmin=0, vmax=1, cmap="viridis", aspect="auto"
+            )
+            ax_sim.set_title("ICA Weight Cosine Similarity")
+            ax_sim.set_xlabel("Sleep SWR Assemblies")
+            ax_sim.set_ylabel("Wake SWR Assemblies")
+            plt.colorbar(im_sim, ax=ax_sim, fraction=0.046, pad=0.04)
+
+            ax_cca = fig.add_subplot(gs[0, 2:])
+            ax_cca.bar(range(1, len(cos_angles) + 1), cos_angles, color="steelblue")
+            ax_cca.axhline(
+                sim_threshold,
+                color="crimson",
+                linestyle="--",
+                label=f"th={sim_threshold}",
+            )
+            ax_cca.set_ylim(0, 1.05)
+            ax_cca.set_title("Subspace CCA (Principal Angle Cosines)")
+            ax_cca.set_xlabel("Canonical Dimension")
+            ax_cca.set_ylabel(r"$\cos(\theta)$")
+            ax_cca.legend()
+
+            # Rows 1 & 2: Mean Spatial Maps (Active & Immobile)
+            group_names = ["Shared (Wake)", "Shared (Sleep)", "Wake-Only", "Sleep-Only"]
+            for row_idx, ep_name in enumerate(["Active", "Immobile"], start=1):
+                for col_idx, g_name in enumerate(group_names):
+                    ax = fig.add_subplot(gs[row_idx, col_idx])
+                    m_avg = mean_maps[g_name][ep_name]
+                    ax.imshow(
+                        m_avg, origin="lower", extent=[0, 1, 0, 1], cmap="cmc.batlow"
+                    )
+                    ax.set_xticks([])
+                    ax.set_yticks([])
+
+                    n_asm = len(groups[g_name])
+                    title = f"{g_name} (n={n_asm})" if row_idx == 1 else ""
+                    if g_name == "Shared (Sleep)" and len(spatial_corrs) > 0:
+                        key = "r_active" if ep_name == "Active" else "r_freezing"
+                        mean_r = np.nanmean([c[key] for c in spatial_corrs])
+                        title += (
+                            f"\nmean r={mean_r:.2f}"
+                            if title
+                            else f"mean r={mean_r:.2f}"
+                        )
+                    if title:
+                        ax.set_title(title, fontsize=10, fontweight="bold")
+                    if col_idx == 0:
+                        ax.set_ylabel(ep_name, fontsize=11, fontweight="bold")
+
+            plt.show()
+
+        return {
+            "canonical_corrs": cos_angles,  # Subspace CCA similarity (1 = identical, 0 = orthogonal)
+            "sim_matrix": sim_matrix,  # (k_wake, k_sleep) ICA weight cosine similarity
+            "shared_pairs": shared_pairs,  # List of (wake_idx, sleep_idx, similarity)
+            "wake_only_idx": wake_only_idx,
+            "sleep_only_idx": sleep_only_idx,
+            "rates": rates,
+            "react_wake": react_wake,
+            "react_sleep": react_sleep,
+            "shared_basis_wake": shared_basis_wake,
+            "shared_basis_sleep": shared_basis_sleep,
+        }
 
 
 class Results_Loader(TuningCurvesPlotter):
@@ -5454,7 +6729,12 @@ class Results_Loader(TuningCurvesPlotter):
             return self.results_df
 
         # Direct Series iteration (avoids iterrows overhead)
-        for res in self.results_df["results"]:
+        for idx, df in self.results_df.groupby("mouse_name"):
+            res = df[
+                "results"
+            ].iloc[
+                0
+            ]  # Computing one Mouse_Results per mouse_name, and then attaching the LazyBreathing proxy to it
             if hasattr(res, "find_session_epochs"):
                 res.find_session_epochs()
 
@@ -5464,6 +6744,8 @@ class Results_Loader(TuningCurvesPlotter):
                 time_mask=getattr(res, "time_mask", None),
                 network_path=getattr(res, "network_path", None),
             )
+            for subres in df["results"][1:]:
+                subres.breathing = res.breathing  # Share the same LazyBreathing
 
         # Attach property proxies to DataFrame columns dynamically if needed
         self.results_df["breathing_rate"] = [
@@ -5553,7 +6835,10 @@ class Results_Loader(TuningCurvesPlotter):
         def _get_mask(row):
             # 1. Dynamically find and call the fetch method (e.g., get_ripples_epochs)
             fetch_func = getattr(row.results.DataHelper, fetch_method)
-            fetch_func()
+            try:
+                fetch_func(network_path=row.results.network_path)
+            except Exception:
+                fetch_func()
 
             # 2. Dynamically pull the populated attribute (e.g., ripples_epochs)
             epochs = getattr(row.results.DataHelper, attr_name)
@@ -5564,12 +6849,13 @@ class Results_Loader(TuningCurvesPlotter):
         return df.apply(_get_mask, axis=1)
 
     def get_clean_df(
-        self, df: Optional[pd.DataFrame] = None, cols: Optional[list] = None
+        self,
+        df: Optional[pd.DataFrame] = None,
+        cols: Optional[list] = None,
+        include_sleep: bool = True,
     ) -> pd.DataFrame:
         """Flattens nested variable-length time-series data dynamically based on the
-
         specific columns requested, ensuring uniform timepoint alignment via
-
         pynapple.
         """
         if df is None:
@@ -5582,18 +6868,175 @@ class Results_Loader(TuningCurvesPlotter):
             df = df.copy()
 
         if cols is None:
-            cols = EXPORT_COLS
+            cols = list(EXPORT_COLS)
+        else:
+            cols = list(cols)
 
         name_time_column = "timeNN"
 
-        # Standardize names up front
+        # ---------------------------------------------------------
+        # 0. Expand "_training" rows with separate Sleep Decoding
+        # ---------------------------------------------------------
+        first_valid_feat = next(
+            (x for x in df["featureTrue"] if isinstance(x, np.ndarray) and x.ndim == 2),
+            None,
+        )
+        n_feat_cols = first_valid_feat.shape[1] if first_valid_feat is not None else 4
+
+        def _unwrap_sleep_array(val, is_2d_feature=False):
+            """Unwraps outer list/batch dimension from sleepFigures.resultsNN_phase arrays."""
+            if val is None:
+                return None
+            # If list of per-epoch arrays, concatenate along time axis
+            if (
+                isinstance(val, list)
+                and len(val) > 0
+                and isinstance(val[0], (np.ndarray, list))
+            ):
+                arrs = [np.asarray(v) for v in val if len(v) > 0]
+                if not arrs:
+                    return np.array([])
+                arr = np.concatenate(arrs, axis=0)
+            else:
+                arr = np.asarray(val)
+
+            if is_2d_feature:
+                # e.g. (1, T, 3) -> (T, 3)
+                if arr.ndim == 3 and arr.shape[0] == 1:
+                    arr = arr[0]
+                elif arr.ndim == 3:
+                    arr = arr.reshape(-1, arr.shape[-1])
+                return arr
+            else:
+                # e.g. (1, T) or (T, 1) -> (T,)
+                return arr.reshape(-1)
+
+        if include_sleep and "results" in df.columns:
+            for idx_name in df.index.names:
+                if idx_name is not None and idx_name not in df.columns:
+                    df[idx_name] = df.index.get_level_values(idx_name)
+
+            # Identify scalar metadata columns (non-array columns) to copy to sleep rows
+            scalar_cols = [
+                c
+                for c in df.columns
+                if not isinstance(df[c].iloc[0], (np.ndarray, list))
+            ]
+
+            sleep_rows = []
+            seen_sleep_keys = set()
+
+            for idx, row in df.iterrows():
+                if row.get("phase") != "_training" and row.get("phase") != "training":
+                    continue
+
+                # Ensure sleep is added only once per (mouse_name, winMS)
+                dedup_key = (row.get("mouse_name"), row.get("winMS"))
+                if dedup_key in seen_sleep_keys:
+                    continue
+
+                res_obj = row["results"]
+                sleep_fig = getattr(
+                    res_obj, "sleepFigures", getattr(res_obj, "SleepFigures", None)
+                )
+                if sleep_fig is None:
+                    continue
+
+                try:
+                    results_nn_phase = getattr(sleep_fig, "resultsNN_phase", None)
+                    if not results_nn_phase:
+                        sleep_fig.load_data()
+                        results_nn_phase = getattr(sleep_fig, "resultsNN_phase", None)
+
+                    if not isinstance(results_nn_phase, dict):
+                        continue
+
+                    seen_sleep_keys.add(dedup_key)
+
+                    for sleep_phase_name, phase_data in results_nn_phase.items():
+                        if not isinstance(phase_data, dict):
+                            continue
+
+                        raw_t = np.asarray(
+                            phase_data.get(
+                                name_time_column, phase_data.get("times", [])
+                            )
+                        )
+                        t_arr = _unwrap_sleep_array(raw_t, is_2d_feature=False)
+                        n_samples = len(t_arr)
+                        if n_samples == 0:
+                            continue
+
+                        # Start with ONLY scalar metadata (do NOT inherit _training behavioral arrays)
+                        new_row = {c: row[c] for c in scalar_cols}
+                        new_row["phase"] = sleep_phase_name
+                        new_row[name_time_column] = t_arr
+
+                        # Populate arrays directly from resultsNN_phase[sleep_phase_name]
+                        for col_key, val in phase_data.items():
+                            if col_key == name_time_column or val is None:
+                                continue
+                            is_feat = col_key in (
+                                "featurePred",
+                                "featureTrue",
+                                "fullPred",
+                            )
+                            arr = _unwrap_sleep_array(val, is_2d_feature=is_feat)
+                            if (
+                                arr is not None
+                                and arr.ndim >= 1
+                                and arr.shape[0] == n_samples
+                            ):
+                                new_row[col_key] = arr
+
+                        # Fill core missing arrays with NaNs of matching length
+                        if "featureTrue" not in new_row:
+                            new_row["featureTrue"] = np.full(
+                                (n_samples, n_feat_cols), np.nan
+                            )
+                        if "linearTrue" not in new_row:
+                            new_row["linearTrue"] = np.full(n_samples, np.nan)
+                        if "alignedSpeed" not in new_row:
+                            new_row["alignedSpeed"] = np.full(n_samples, np.nan)
+
+                        sleep_rows.append(new_row)
+
+                except Exception as e:
+                    warn(f"Could not load sleepFigures data for row {idx}: {e}")
+
+            if sleep_rows:
+                sleep_df = pd.DataFrame(sleep_rows)
+                df = pd.concat(
+                    [df.reset_index(drop=True), sleep_df],
+                    ignore_index=True,
+                )
+
+                # Any array column present in behavioral rows (e.g. Shock_epoch, maxp)
+                # that wasn't in sleep phase_data will be NaN (float) in sleep_df -> pad to length n_samples
+                for col in df.columns:
+                    if col in scalar_cols or col == name_time_column:
+                        continue
+                    is_array_col = (
+                        df[col].apply(lambda x: isinstance(x, (np.ndarray, list))).any()
+                    )
+                    if is_array_col:
+                        df[col] = df.apply(
+                            lambda r: (
+                                r[col]
+                                if isinstance(r[col], (np.ndarray, list))
+                                else np.full(len(r[name_time_column]), np.nan)
+                            ),
+                            axis=1,
+                        )
+
+        # Standardize names up front (is_fast is computed via get_mov_epochs)
         col_name_mapping = {
             "speed": "alignedSpeed",
             "time": name_time_column,
             "certainty": "predLoss",
             "linear": "linearTrue",
             "linear_hat": "linearPred",
-            "is_fast": "speedMask",
+            "bayes_linear": "bayesLinPred",
         }
         cols = [col_name_mapping.get(col, col) for col in cols]
         name_time_column = col_name_mapping.get(name_time_column, name_time_column)
@@ -5614,19 +7057,31 @@ class Results_Loader(TuningCurvesPlotter):
         which_restrictor = next((c for c in cols if c in restrict_targets), None)
 
         # 1. Configuration Mappings
-        if df.iloc[0].featureTrue.shape[1] == 4:
+        if n_feat_cols == 4:
             true_mapping = {"x": 0, "y": 1, "head_dir": 2, "thigmo": 3}
             pred_mapping = {"x_hat": 0, "y_hat": 1, "head_dir_hat": 2, "thigmo_hat": 3}
-        elif df.iloc[0].featureTrue.shape[1] == 3:
-            try:
-                cols.remove("thigmo")
-                cols.remove("thigmo_hat")
-            except ValueError:
-                pass
+            bayes_pred_mapping = {
+                "bayes_x": 0,
+                "bayes_y": 1,
+                "bayes_head_dir_hat": 2,
+            }
+        elif n_feat_cols == 3:
+            for c_rem in ("thigmo", "thigmo_hat"):
+                if c_rem in cols:
+                    cols.remove(c_rem)
             true_mapping = {"x": 0, "y": 1, "head_dir": 2}
             pred_mapping = {"x_hat": 0, "y_hat": 1, "head_dir_hat": 2}
+            bayes_pred_mapping = {
+                "bayes_x": 0,
+                "bayes_y": 1,
+                "bayes_head_dir_hat": 2,
+            }
 
         epoch_configs = {
+            "is_fast": {
+                "fetch_method": "get_mov_epochs",
+                "attr_name": "mov_epochs",
+            },
             "is_ripples": {
                 "fetch_method": "get_ripples_epochs",
                 "attr_name": "ripples_epochs",
@@ -5635,19 +7090,51 @@ class Results_Loader(TuningCurvesPlotter):
                 "fetch_method": "get_freeze_epochs",
                 "attr_name": "freeze_epochs",
             },
+            "is_slow_freezing": {
+                "fetch_method": "get_slow_breathing_freeze_epochs",
+                "attr_name": "slow_freeze_epochs",
+            },
+            "is_fast_freezing": {
+                "fetch_method": "get_fast_breathing_freeze_epochs",
+                "attr_name": "fast_freeze_epochs",
+            },
             "is_stim": {
                 "fetch_method": "get_stim_epochs",
                 "attr_name": "stim_epochs",
+            },
+            "is_sws": {
+                "fetch_method": "get_sws_epochs",
+                "attr_name": "sws_epochs",
+            },
+            "is_rem": {
+                "fetch_method": "get_rem_epochs",
+                "attr_name": "rem_epochs",
+            },
+            "is_wake_in_sleep": {
+                "fetch_method": "get_sleep_wake_epochs",
+                "attr_name": "wake_epochs_in_sleep",
+            },
+            "is_microwake": {
+                "fetch_method": "get_micro_wake_epochs",
+                "attr_name": "microwake_epochs",
+            },
+            "is_spindle": {
+                "fetch_method": "get_spindle_epochs",
+                "attr_name": "spindle_epochs",
+            },
+            "is_delta": {
+                "fetch_method": "get_delta_epochs",
+                "attr_name": "delta_epochs",
             },
         }
 
         # 2. Preprocess Metadata, Index levels, and Custom Mask Arrays
         for col in cols:
-            if col in true_mapping or col in pred_mapping:
+            if col in true_mapping or col in pred_mapping or col in bayes_pred_mapping:
                 continue
             if col in df.index.names and col not in df.columns:
                 df[col] = df.index.get_level_values(col)
-            if col in epoch_configs and col not in df.columns:
+            if col in epoch_configs and (col not in df.columns or df[col].isna().any()):
                 cfg = epoch_configs[col]
                 print(
                     f"Computing epoch mask for '{col}' using {cfg['fetch_method']} and {cfg['attr_name']}..."
@@ -5658,34 +7145,41 @@ class Results_Loader(TuningCurvesPlotter):
             if col not in df.columns:
                 raise ValueError(f"Requested column '{col}' not found in DataFrame.")
             if col == "phase":
-                df[col] = df[col].map(PHASE_MAPPING)
+                next_phase_id = max(PHASE_MAPPING.values()) + 1
+                dynamic_map = dict(PHASE_MAPPING)
+                for p in df[col].unique():
+                    if p not in dynamic_map:
+                        dynamic_map[p] = next_phase_id
+                        next_phase_id += 1
+                df[col] = df[col].map(dynamic_map).astype(int)
+                # also give the Str name of the phase in a new column
+                df["phase_name"] = df[col].map({v: k for k, v in dynamic_map.items()})
+                if "phase_name" not in cols:
+                    cols.append("phase_name")
+
             if col == "mouse":
                 df[col] = df[col].astype(int)
 
         if need_to_restrict:
-            # Automatically detect any column that contains array data per row
-            # This ensures features, speeds, and custom masks are ALL processed
             array_cols = [
                 c
                 for c in df.columns
                 if isinstance(df[c].iloc[0], (np.ndarray, list)) and c in cols
             ]
 
-            array_cols.append(
-                name_time_column
-            )  # Ensure timeNN is included for remapping
-            array_cols.append(
-                which_restrictor
-            )  # Ensure the restrictor column is included
+            array_cols.append(name_time_column)
+            array_cols.append(which_restrictor)
             if any(c in true_mapping for c in cols):
                 array_cols.append("featureTrue")
             if any(c in pred_mapping for c in cols):
                 array_cols.append("featurePred")
+            if any(c in bayes_pred_mapping for c in cols):
+                array_cols.append("bayesPred")
 
-            array_cols = list(set(array_cols))  # Remove duplicates if any
+            array_cols = list(set(array_cols))
 
             def align_row_time_series(row):
-                times = row[name_time_column]
+                times = np.asarray(row[name_time_column]).squeeze()
                 time_ts = Ts(t=times)
 
                 target_tsd = row[which_restrictor].restrict(time_ts.time_support)
@@ -5717,9 +7211,12 @@ class Results_Loader(TuningCurvesPlotter):
 
                     val = np.array(row[c])
 
+                    if val.ndim == 0 or val.shape[0] != len(times):
+                        row[c] = [np.full(expected_len, np.nan)]
+                        continue
+
                     if len(val.shape) == 1 or val.shape[1] <= 1:
-                        source_tsd = Tsd(t=times, d=val)
-                        # Map to the new target baseline timestamps
+                        source_tsd = Tsd(t=times, d=val.squeeze())
                         row[c] = [target_tsd.value_from(source_tsd).values]
                     else:
                         source_tsd = TsdFrame(t=times, d=val)
@@ -5729,17 +7226,16 @@ class Results_Loader(TuningCurvesPlotter):
 
             df[array_cols] = df[array_cols].apply(align_row_time_series, axis=1)
 
-            # UNWRAP: Restore the inner numpy arrays back to direct cell values
             for c in array_cols:
                 df[c] = df[c].apply(lambda x: x[0] if isinstance(x, list) else x)
 
             print("Time alignment complete.")
 
         # 4. Establish accurate tracking for final array lengths
-        if "featureTrue" in df.columns:
-            lengths = [len(x) for x in df["featureTrue"]]
-        elif "featurePred" in df.columns:
+        if "featurePred" in df.columns:
             lengths = [len(x) for x in df["featurePred"]]
+        elif "featureTrue" in df.columns:
+            lengths = [len(x) for x in df["featureTrue"]]
         elif need_to_restrict:
             lengths = [len(x) for x in df[which_restrictor]]
         else:
@@ -5763,10 +7259,18 @@ class Results_Loader(TuningCurvesPlotter):
                 idx = pred_mapping[col]
                 extracted_data[col] = pred_matrix[:, idx]
 
+            elif col in bayes_pred_mapping:
+                if pred_matrix is None:
+                    pred_matrix = np.concatenate(df["bayesPred"].values, axis=0)
+                idx = bayes_pred_mapping[col]
+                extracted_data[col] = pred_matrix[:, idx]
+
             elif col in df.columns:
                 first_val = df[col].iloc[0]
                 if isinstance(first_val, (np.ndarray, list)):
-                    extracted_data[col] = np.concatenate(df[col].values)
+                    extracted_data[col] = np.concatenate(
+                        [np.asarray(x).squeeze() for x in df[col].values]
+                    )
                 else:
                     extracted_data[col] = np.repeat(df[col].values, lengths)
             else:
@@ -5778,9 +7282,13 @@ class Results_Loader(TuningCurvesPlotter):
         clean_df.rename(columns=inverted_mapping, inplace=True)
 
         for col in clean_df.columns:
-            if col.startswith("is") and len(np.unique(clean_df[col].values)) == 2:
-                clean_df[col] = clean_df[col].astype(bool)
+            if (
+                col.startswith("is")
+                and len(np.unique(clean_df[col].dropna().values)) <= 2
+            ):
+                clean_df[col] = clean_df[col].fillna(False).astype(bool)
 
+        # ZoneEpoch mapping
         if all([col in clean_df.columns for col in EPOCH_MAPPING.keys()]):
             epoch_cols = list(EPOCH_MAPPING.keys())
             clean_df["ZoneEpoch"] = (
@@ -5788,6 +7296,20 @@ class Results_Loader(TuningCurvesPlotter):
                 .astype(bool)
                 .idxmax(axis=1)
                 .map(EPOCH_MAPPING)
+            )
+
+        # SleepStage mapping
+        present_sleep_cols = [
+            col for col in SLEEP_STAGE_MAPPING.keys() if col in clean_df.columns
+        ]
+        if present_sleep_cols:
+            sleep_bool_df = clean_df.reset_index(drop=True)[present_sleep_cols].astype(
+                bool
+            )
+            clean_df["SleepStage"] = np.where(
+                sleep_bool_df.any(axis=1),
+                sleep_bool_df.idxmax(axis=1).map(SLEEP_STAGE_MAPPING),
+                "Undefined",
             )
 
         return clean_df
@@ -7264,13 +8786,18 @@ class Results_Loader(TuningCurvesPlotter):
 
         folder = folder or getattr(self, "folderFigures", None)
         suffixes = suffixes or getattr(self, "suffixes", [""])
-        nameExps = nameExp or self.results_df["nameExp"].unique()
+        nameExps = nameExp or self.nameExp
+        if isinstance(nameExps, str):
+            nameExps = [nameExps]
 
         for suffix in suffixes:
             suffix_tag = suffix.strip("_")
             print(f"\nProcessing suffix: {suffix} (tag: {suffix_tag})")
-            grouped = self.results_df.query("phase == @suffix_tag").groupby(
-                ["nameExp", "phase", "winMS"]
+            grouped = (
+                self.results_df.copy()
+                .reset_index()
+                .query("phase == @suffix_tag")
+                .groupby(["nameExp", "phase", "winMS"])
             )
 
             for (nameExp, phase, winMS), df in grouped:
@@ -9360,24 +10887,10 @@ class Results_Loader(TuningCurvesPlotter):
         idWindow: int = 0,
         use_speed_filter: bool = True,
         count_thresh: Optional[int] = None,
+        keep_id_neurons_dict: Optional[dict] = None,
+        return_kept_dict: bool = False,
         **kwargs,
     ):
-        """
-        Computes the tuning curves for all mice on one suffix.
-
-        Parameters:
-        - suffix: The suffix to use for accessing the results. If None, it will be determined as training.
-        - feature_name: The name of the feature to compute tuning curves for (default is "linearTrue").
-        - idWindow: The index of the window to use for accessing the feature and speed mask (default is 0).
-        - use_speed_filter: Whether to apply a speed filter to the epochs used for computing tuning curves (default is True).
-        - count_thresh: If provided, neurons with total counts below this threshold will be excluded from the tuning curves.
-        - kwargs: Additional keyword arguments for plotting the tuning curves. If 'plot' is True (default), the tuning curves will be plotted. You can also provide 'sort_map' and 'list_neurons' for sorting the tuning curves.
-
-        Returns:
-        - concat: A concatenated array of tuning curves for all mice.
-        - sort_map: A mapping of neuron IDs to their sorted positions, if sorting was performed.
-        """
-
         keep_mice = kwargs.pop("keep_mice", None)
         remove_mice = kwargs.pop("remove_mice", None)
         bin_size = kwargs.pop("bin_size", 0.05)
@@ -9385,31 +10898,39 @@ class Results_Loader(TuningCurvesPlotter):
 
         if keep_mice is not None and remove_mice is not None:
             raise ValueError("Cannot specify both keep_mice and remove_mice.")
-
         if keep_mice is not None:
-            if not isinstance(keep_mice, list):
-                keep_mice = [keep_mice]
-            keep_mice = set([str(mouse) for mouse in keep_mice])
-
+            keep_mice = set(
+                [
+                    str(mouse)
+                    for mouse in (
+                        keep_mice if isinstance(keep_mice, list) else [keep_mice]
+                    )
+                ]
+            )
         if remove_mice is not None:
-            if not isinstance(remove_mice, list):
-                remove_mice = [remove_mice]
-            remove_mice = set([str(mouse) for mouse in remove_mice])
+            remove_mice = set(
+                [
+                    str(mouse)
+                    for mouse in (
+                        remove_mice if isinstance(remove_mice, list) else [remove_mice]
+                    )
+                ]
+            )
 
-        # Standardize phase extraction text string
         phase = suffix.strip("_") if "_" in suffix else suffix
 
-        # --- MULTIINDEX FIX 1: Extract phase cross-section safely ---
-        # Instead of flat column querying, pull the explicit index slice
         if "phase" in self.results_df.index.names:
             phase_df = self.results_df.xs(phase, level="phase")
         else:
-            # Fallback if index was completely flattened beforehand
             phase_df = self.results_df[self.results_df["phase"] == phase]
 
         if phase_df.empty:
-            print(f"Warning: No data found matching phase '{phase}' in results_df.")
-            return np.array([]), np.array([]), np.array([])
+            print(f"Warning: No data found matching phase '{phase}'.")
+            return (
+                (np.array([]), np.array([]), np.array([]), {})
+                if return_kept_dict
+                else (np.array([]), np.array([]), np.array([]))
+            )
 
         manipe = kwargs.pop("manipe", None)
         if manipe is not None:
@@ -9418,125 +10939,174 @@ class Results_Loader(TuningCurvesPlotter):
             else:
                 phase_df = phase_df[phase_df["manipe"] == manipe]
 
-            if phase_df.empty:
-                print(
-                    f"Warning: No data found matching manipe '{manipe}' in phase '{phase}' of results_df."
-                )
-
         spike_datas_list = []
         tuning_curves_list = []
+        global_id_neurons = []
+        mouse_kept_dict = {}
 
-        # Dynamic detection of your exact indexing names to support either variant
+        # Determine exactly how many spatial bins to expect to safely inject NaNs
+        expected_bins = kwargs.get("nb_bins", 50)
+        if feature_name != "linearTrue" and feature_name != "linearPred":
+            expected_bins = 20  # 2D default usually
+
         mouse_col = "mouse_name" if "mouse_name" in phase_df.index.names else "mouse"
         groupby_levels = [mouse_col, "manipe"]
 
-        # --- MULTIINDEX FIX 2: Group by MultiIndex Levels cleanly ---
-        for (mouse, manipe), group_df in phase_df.groupby(level=groupby_levels):
-            # Keep/Remove identifier filtering flags
-            if keep_mice is not None and str(mouse) not in keep_mice:
-                print(f"Skipping mouse {mouse} as it is not in the keep_mice list.")
+        for (mouse, m_grp), group_df in phase_df.groupby(level=groupby_levels):
+            mouse_str = str(mouse)
+
+            if keep_mice is not None and mouse_str not in keep_mice:
                 continue
-            if remove_mice is not None and str(mouse) in remove_mice:
-                print(f"Skipping mouse {mouse} as it is in the remove_mice list.")
+            if remove_mice is not None and mouse_str in remove_mice:
                 continue
 
-            # --- MULTIINDEX FIX 3: Target a single window safely ---
-            # Since group_df contains multiple windows, locate the specified idWindow index row
+            # --- CRITICAL: If we are matching a template, we MUST honor it ---
+            local_keep = None
+            expected_n_neurons = 0
+            if keep_id_neurons_dict is not None:
+                if mouse_str not in keep_id_neurons_dict:
+                    continue  # This mouse wasn't in the baseline, safely skip
+
+                global_ids_for_mouse = keep_id_neurons_dict[mouse_str]
+                expected_n_neurons = len(global_ids_for_mouse)
+                if expected_n_neurons == 0:
+                    continue  # This mouse had 0 neurons survive baseline, safely skip
+
+                local_keep = np.array(
+                    [int(gid.split("_")[-1]) for gid in global_ids_for_mouse]
+                )
+
             if "winMS" in group_df.index.names:
                 try:
-                    # Find the row matching the explicit window index value
-                    # (Assuming windows are indexed by actual ID numbers or ordinal locations)
                     unique_wins = group_df.index.get_level_values("winMS").unique()
-                    target_win = unique_wins[idWindow]
-                    row_slice = group_df.xs(target_win, level="winMS").iloc[0]
+                    row_slice = group_df.xs(unique_wins[idWindow], level="winMS").iloc[
+                        0
+                    ]
                 except IndexError:
-                    print(
-                        f"Warning: Window offset idWindow={idWindow} out of range for mouse {mouse}. Defaulting to first row."
-                    )
                     row_slice = group_df.iloc[0]
             else:
                 row_slice = group_df.iloc[0]
 
-            # Extract object data container out of your row metrics
             mouse_results = row_slice["results"]
-            mouse_label = f"mouse {mouse} | {manipe}"
 
-            mouse_tuning_curves, _, mouse_spike_data, _ = (
-                _compute_tuning_curves_for_result(
-                    mouse_results,
-                    suffix=suffix,
-                    feature_name=feature_name,
-                    idWindow=idWindow,
-                    use_speed_filter=use_speed_filter,
-                    count_thresh=None,
-                    bin_size=bin_size,
-                    mode=mode,
-                    epoch=kwargs.get("epoch", None),
-                    half=kwargs.get("half", None),
+            try:
+                mouse_tuning_curves, mouse_id_neurons, mouse_spike_data, _, _ = (
+                    _compute_tuning_curves_for_result(
+                        mouse_results,
+                        suffix=suffix,
+                        feature_name=feature_name,
+                        idWindow=idWindow,
+                        use_speed_filter=use_speed_filter,
+                        count_thresh=count_thresh if local_keep is None else None,
+                        keep_id_neurons=local_keep,
+                        bin_size=bin_size,
+                        mode=mode,
+                        **kwargs,
+                    )
                 )
-            )
+            except Exception as e:
+                warn(f"Warning: Tuning curve computation crashed for {mouse_str}: {e}")
+                mouse_tuning_curves = None
 
+            # --- THE FIX: Safe NaN Injection for Failed Mice ---
             if (
                 mouse_tuning_curves is None
                 or np.nansum(mouse_tuning_curves.values) == 0
             ):
                 warn(
-                    f"Warning: Tuning curves or spike data could not be computed for {mouse_label}. Adding NaN only."
+                    f"Warning: Tuning curves failed or returned empty for {mouse_str}. Injecting NaNs to preserve matrix shape."
                 )
+
+                if keep_id_neurons_dict is not None:
+                    # If we are strictly matching a template, inject exactly expected_n_neurons NaNs
+                    nan_matrix = np.full((expected_n_neurons, expected_bins), np.nan)
+                    tuning_curves_list.append(nan_matrix)
+                    global_id_neurons.extend(keep_id_neurons_dict[mouse_str])
+                    # (Spike data is broken for this mouse, but we don't strictly need it for matrix concats)
+                continue
 
             mouse_spike_data.set_info(
                 metadata={
                     "phase": [phase] * len(mouse_spike_data),
-                    "mouse": [mouse_label] * len(mouse_spike_data),
+                    "mouse": [f"mouse {mouse} | {m_grp}"] * len(mouse_spike_data),
                 }
             )
 
+            # Format the global IDs strictly
+            global_ids = [f"{mouse_str}_{nid}" for nid in mouse_id_neurons]
+
+            if return_kept_dict:
+                mouse_kept_dict[mouse_str] = global_ids
+
+            global_id_neurons.extend(global_ids)
             spike_datas_list.append(mouse_spike_data)
-            tuning_curves_list.append(mouse_tuning_curves)
+            tuning_curves_list.append(mouse_tuning_curves.values)
 
         if not tuning_curves_list:
-            print("No valid data processed for concatenated tuning curves.")
-            return np.array([]), np.array([]), np.array([])
+            return (
+                (np.array([]), np.array([]), np.array([]), {})
+                if return_kept_dict
+                else (np.array([]), np.array([]), np.array([]))
+            )
 
-        self.all_spikes = TsGroup.merge_group(
-            *spike_datas_list, reset_index=True, reset_time_support=True
+        concat = np.concatenate(tuning_curves_list, axis=0)
+        id_neurons = np.array(global_id_neurons)
+
+        ordered, sort_map = self.compute_linear_tuning_curves_order(
+            lin_place_fields=concat,
+            bin_edges=np.linspace(0, 1, concat.shape[1] + 1),
+            sort_map=kwargs.pop("sort_map", None),
+            list_neurons=kwargs.pop("list_neurons", None),
         )
+        if kwargs.pop("plot", True):
+            plot_kwargs = kwargs.copy()
+            plot_kwargs.pop("normalize")
+            self.plot_linear_tuning_curves(
+                ordered,
+                title=f"LT Curves on {feature_name}\n({phase})",
+                normalize=True,
+                **plot_kwargs,
+            )
 
-        id_neurons = np.arange(0, len(self.all_spikes))
-        if count_thresh is not None:
-            concat = []
-            kept = []
-            for tc in tuning_curves_list:
-                under_thresh = np.sum(tc.counts, axis=1) < count_thresh
-                concat.append(tc[~under_thresh])
-                kept.append(~under_thresh)
-            concat = np.concatenate(concat, axis=0)
-            kept = np.concatenate(kept, axis=0)
-            id_neurons = id_neurons[kept]
-            print(
-                f"Applied count threshold of {count_thresh}, keeping {len(id_neurons)} neurons out of {kept.shape[0]}."
+        if return_kept_dict:
+            return concat, sort_map, id_neurons, mouse_kept_dict
+        return concat, sort_map, id_neurons
+
+    def compute_linear_tuning_curves_order(
+        self,
+        lin_place_fields: List[np.ndarray] | np.ndarray,
+        bin_edges: np.ndarray,
+        sort_map: Optional[np.ndarray] = None,
+        list_neurons: Optional[List[int] | np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Based on the linear tuning curves, compute an ordering of the neurons to plot them in a more interpretable way. If sort_map is provided, use it directly as the order. Otherwise, compute the preferred linear position for each neuron and sort by that. If list_neurons is provided, only keep those neurons in the final order and place fields.
+
+        Args:
+            lin_place_fields (list of np.ndarray): List of linear tuning curves for each neuron.
+            bin_edges (np.ndarray): Edges of the bins used for the linear tuning curves.
+            sort_map (list of int, optional): Predefined order of neuron indices. If None, the order will be computed based on preferred linear positions.
+            list_neurons (list of int, optional): List of neuron indices to include in the final order. If None, all neurons will be included.
+
+        Returns:
+            ordered_lin_place_fields (np.ndarray): Linear tuning curves ordered according to the computed or provided sort_map.
+            linear_pos_argsort (list of int): The order of neuron indices used for sorting.
+        """
+
+        if sort_map is None:
+            # Call the shared smooth ordering method
+            _, linear_pos_argsort = self._get_preferred_positions(
+                lin_place_fields, bin_edges
             )
         else:
-            concat = np.concatenate(tuning_curves_list, axis=0)
+            linear_pos_argsort = sort_map
 
-        if kwargs.pop("plot", True):
-            ordered, sort_map = self.compute_linear_tuning_curves_order(
-                lin_place_fields=concat,
-                bin_edges=np.linspace(0, 1, concat.shape[1] + 1),
-                sort_map=kwargs.pop("sort_map", None),
-                list_neurons=kwargs.pop("list_neurons", None),
-            )
-            title = kwargs.pop(
-                "title",
-                f"""LT Curves on {feature_name}
-                ({phase} - speed {use_speed_filter})""",
-            )
-            kwargs["title"] = title
-            kwargs["normalize"] = True
-            self.plot_linear_tuning_curves(ordered, **kwargs)
-            return concat, sort_map, id_neurons
+        if list_neurons is not None:
+            lin_place_fields = np.array(lin_place_fields)[list_neurons]
 
-        return concat, np.arange(concat.shape[0]), id_neurons
+        ordered_lin_place_fields = np.array(lin_place_fields)[linear_pos_argsort]
+
+        return ordered_lin_place_fields, np.array(linear_pos_argsort)
 
     def run_comprehensive_onoff_analysis(
         self,
@@ -9549,19 +11119,13 @@ class Results_Loader(TuningCurvesPlotter):
         manipe: Optional[str] = None,
         focus_on: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """
-        Extracts PETH count properties, defines ON/OFF/Neutral/NAN populations,
-        and cross-references them to Multi-Phase Spatial Tuning Curves including
-        first/second session halves for split-half baseline control stability metrics
-        across ALL neurons and specific functional subpopulations.
-        """
+
         phase_build = "_training"
         phases = ["cond", "post"]
         all_phases = [phase_build] + phases
 
-        # 1. Base reference extraction to establish master arrays and id allocations
         print("Extracting baseline tuning curve structures for freezing...")
-        concat_base, sort_map_base, id_neurons_base = (
+        concat_base, sort_map_base, id_neurons_base, mouse_kept_dict = (
             self.get_concatenated_tuning_curves(
                 suffix=phase_build,
                 feature_name=feature_name,
@@ -9571,6 +11135,7 @@ class Results_Loader(TuningCurvesPlotter):
                 remove_mice=remove_mice,
                 use_speed_filter=use_speed_filter,
                 manipe=manipe,
+                return_kept_dict=True,
             )
         )
         concat_base, sort_map_base = self.compute_linear_tuning_curves_order(
@@ -9578,7 +11143,6 @@ class Results_Loader(TuningCurvesPlotter):
         )
 
         mouse_peth_registry = {}
-
         phase = phase_build.strip("_") if "_" in phase_build else phase_build
         phase_df = (
             self.results_df.xs(phase, level="phase")
@@ -9591,17 +11155,21 @@ class Results_Loader(TuningCurvesPlotter):
         mouse_col = "mouse_name" if "mouse_name" in phase_df.index.names else "mouse"
         groupby_levels = [mouse_col, "manipe"]
 
-        # 2. Iterate through rows to find raw modulated freeze properties
         print("Processing freeze modulation metrics on raw count data...")
-        global_neuron_offset = 0
-        global_on_indices = []
-        global_off_indices = []
-        global_uninfluenced_indices = []
-        global_nan_indices = []
-        global_delayed_on_indices = []
+        global_on_ids = []
+        global_off_ids = []
+        global_neu_ids = []
+        global_nan_ids = []
+        global_del_ids = []
 
-        for (mouse, manipe), group_df in phase_df.groupby(level=groupby_levels):
-            if remove_mice is not None and str(mouse) in remove_mice:
+        for (mouse, m_grp), group_df in phase_df.groupby(level=groupby_levels):
+            mouse_str = str(mouse)
+
+            if remove_mice is not None and mouse_str in remove_mice:
+                continue
+
+            local_kept_neurons = mouse_kept_dict.get(mouse_str, np.array([]))
+            if len(local_kept_neurons) == 0:
                 continue
 
             row_slice = (
@@ -9623,123 +11191,118 @@ class Results_Loader(TuningCurvesPlotter):
                 )
 
             if peth_res is not None:
-                mouse_peth_registry[str(mouse)] = peth_res
+                mouse_peth_registry[mouse_str] = peth_res
 
-                # Map local boolean masks to the cumulative global vector layout
-                local_on = (
-                    np.where(peth_res["on_neurons_mask"])[0] + global_neuron_offset
-                )
-                local_off = (
-                    np.where(peth_res["off_neurons_mask"])[0] + global_neuron_offset
-                )
-                local_uninfluenced = (
-                    np.where(peth_res["uninfluenced_neurons_mask"])[0]
-                    + global_neuron_offset
-                )
-                local_nan = (
-                    np.where(peth_res["nan_neurons_mask"])[0] + global_neuron_offset
-                )
-                # Safely handle delayed_on if it exists (returns an empty list if around="ripples")
-                local_delayed = []
-                if "delayed_on_neurons_mask" in peth_res:
-                    local_delayed = (
-                        np.where(peth_res["delayed_on_neurons_mask"])[0]
-                        + global_neuron_offset
-                    )
+                # FALLBACK IF neuron_ids IS MISSING!
+                if "neuron_ids" in peth_res:
+                    peth_ids = np.array(peth_res["neuron_ids"])
+                else:
+                    peth_ids = np.arange(len(peth_res["on_neurons_mask"]))
 
-                global_on_indices.extend(local_on)
-                global_off_indices.extend(local_off)
-                global_uninfluenced_indices.extend(local_uninfluenced)
-                global_nan_indices.extend(local_nan)
-                global_delayed_on_indices.extend(local_delayed)
-                global_neuron_offset += peth_res["n_neurons_raw"]
+                local_on = peth_ids[peth_res["on_neurons_mask"]]
+                local_off = peth_ids[peth_res["off_neurons_mask"]]
+                local_neu = peth_ids[peth_res["uninfluenced_neurons_mask"]]
+                local_nan = peth_ids[peth_res["nan_neurons_mask"]]
+                local_del = (
+                    peth_ids[peth_res["delayed_on_neurons_mask"]]
+                    if "delayed_on_neurons_mask" in peth_res
+                    else []
+                )
+
+                global_on_ids.extend(
+                    [
+                        f"{mouse_str}_{nid}"
+                        for nid in local_on
+                        if f"{mouse_str}_{nid}" in local_kept_neurons
+                    ]
+                )
+                global_off_ids.extend(
+                    [
+                        f"{mouse_str}_{nid}"
+                        for nid in local_off
+                        if f"{mouse_str}_{nid}" in local_kept_neurons
+                    ]
+                )
+                global_neu_ids.extend(
+                    [
+                        f"{mouse_str}_{nid}"
+                        for nid in local_neu
+                        if f"{mouse_str}_{nid}" in local_kept_neurons
+                    ]
+                )
+                global_nan_ids.extend(
+                    [
+                        f"{mouse_str}_{nid}"
+                        for nid in local_nan
+                        if f"{mouse_str}_{nid}" in local_kept_neurons
+                    ]
+                )
+                global_del_ids.extend(
+                    [
+                        f"{mouse_str}_{nid}"
+                        for nid in local_del
+                        if f"{mouse_str}_{nid}" in local_kept_neurons
+                    ]
+                )
             else:
-                try:
-                    n_raw = len(mouse_results.DataHelper.get_spike_data())
-                    global_nan_indices.extend(np.arange(n_raw) + global_neuron_offset)
-                    global_neuron_offset += n_raw
-                except Exception:
-                    pass
+                global_nan_ids.extend(local_kept_neurons)
 
-        global_on_indices = np.array(global_on_indices)
-        global_off_indices = np.array(global_off_indices)
-        global_uninfluenced_indices = np.array(global_uninfluenced_indices)
-        global_nan_indices = np.array(global_nan_indices)
-        global_delayed_on_indices = np.array(global_delayed_on_indices)
+        mask_on = np.isin(id_neurons_base, global_on_ids)
+        mask_off = np.isin(id_neurons_base, global_off_ids)
+        mask_neu = np.isin(id_neurons_base, global_neu_ids)
+        mask_del = np.isin(id_neurons_base, global_del_ids)
+        mask_nan = np.isin(id_neurons_base, global_nan_ids)
 
-        # 3. Dynamic multi-phase tracking loops for spatial tuning maps (Full, 1st half, 2nd half)
         tuning_curves_by_phase = {}
         tuning_curves_by_phase_1st = {}
         tuning_curves_by_phase_2nd = {}
 
         print(f"Extracting spatial patterns for feature target: {feature_name}...")
         for suff in all_phases:
-            # Full phase block matrix extraction
             tc_matrix, _, _ = self.get_concatenated_tuning_curves(
                 suffix=suff,
                 feature_name=feature_name,
                 add_colorbar=False,
                 count_thresh=None,
+                keep_id_neurons_dict=mouse_kept_dict,
                 sort_map=sort_map_base,
-                list_neurons=id_neurons_base,
                 plot=False,
                 remove_mice=remove_mice,
                 use_speed_filter=use_speed_filter,
+                manipe=manipe,
             )
             tuning_curves_by_phase[suff] = tc_matrix
 
-            # First half-block matrix extraction
             tc_matrix_1st, _, _ = self.get_concatenated_tuning_curves(
                 suffix=suff,
                 feature_name=feature_name,
                 half="first",
                 add_colorbar=False,
                 count_thresh=None,
+                keep_id_neurons_dict=mouse_kept_dict,
                 sort_map=sort_map_base,
-                list_neurons=id_neurons_base,
                 plot=False,
                 remove_mice=remove_mice,
                 use_speed_filter=use_speed_filter,
+                manipe=manipe,
             )
             tuning_curves_by_phase_1st[suff] = tc_matrix_1st
 
-            # Second half-block matrix extraction
             tc_matrix_2nd, _, _ = self.get_concatenated_tuning_curves(
                 suffix=suff,
                 feature_name=feature_name,
                 half="second",
                 add_colorbar=False,
                 count_thresh=None,
+                keep_id_neurons_dict=mouse_kept_dict,
                 sort_map=sort_map_base,
-                list_neurons=id_neurons_base,
                 plot=False,
                 remove_mice=remove_mice,
                 use_speed_filter=use_speed_filter,
+                manipe=manipe,
             )
             tuning_curves_by_phase_2nd[suff] = tc_matrix_2nd
 
-        # Cross-reference tracking definitions against baseline template neurons
-        on_neurons_aligned = np.intersect1d(id_neurons_base, global_on_indices)
-        off_neurons_aligned = np.intersect1d(id_neurons_base, global_off_indices)
-        uninfluenced_neurons_aligned = np.intersect1d(
-            id_neurons_base, global_uninfluenced_indices
-        )
-        delayed_on_neurons_aligned = np.intersect1d(
-            id_neurons_base, global_delayed_on_indices
-        )
-        nan_neurons_aligned = np.intersect1d(id_neurons_base, global_nan_indices)
-
-        on_locs_in_base = np.searchsorted(id_neurons_base, on_neurons_aligned)
-        off_locs_in_base = np.searchsorted(id_neurons_base, off_neurons_aligned)
-        uninfluenced_locs_in_base = np.searchsorted(
-            id_neurons_base, uninfluenced_neurons_aligned
-        )
-        delayed_on_locs_in_base = np.searchsorted(
-            id_neurons_base, delayed_on_neurons_aligned
-        )
-        nan_locs_in_base = np.searchsorted(id_neurons_base, nan_neurons_aligned)
-
-        # Initialize multi-cohort containers
         tuning_curves_on_population = {}
         tuning_curves_off_population = {}
         tuning_curves_uninfluenced_population = {}
@@ -9757,79 +11320,64 @@ class Results_Loader(TuningCurvesPlotter):
         tuning_curves_uninfluenced_population_2nd = {}
 
         for suff in all_phases:
-            # Slicing full session matrices
-            tuning_curves_on_population[suff] = tuning_curves_by_phase[suff][
-                on_locs_in_base
-            ]
-            tuning_curves_off_population[suff] = tuning_curves_by_phase[suff][
-                off_locs_in_base
-            ]
+            tuning_curves_on_population[suff] = tuning_curves_by_phase[suff][mask_on]
+            tuning_curves_off_population[suff] = tuning_curves_by_phase[suff][mask_off]
             tuning_curves_uninfluenced_population[suff] = tuning_curves_by_phase[suff][
-                uninfluenced_locs_in_base
+                mask_neu
             ]
             tuning_curves_delayed_population[suff] = tuning_curves_by_phase[suff][
-                delayed_on_locs_in_base
+                mask_del
             ]
+            tuning_curves_nan_population[suff] = tuning_curves_by_phase[suff][mask_nan]
 
-            tuning_curves_nan_population[suff] = tuning_curves_by_phase[suff][
-                nan_locs_in_base
-            ]
-
-            # Slicing first-half session matrices
             tuning_curves_on_population_1st[suff] = tuning_curves_by_phase_1st[suff][
-                on_locs_in_base
+                mask_on
             ]
             tuning_curves_off_population_1st[suff] = tuning_curves_by_phase_1st[suff][
-                off_locs_in_base
+                mask_off
             ]
             tuning_curves_uninfluenced_population_1st[suff] = (
-                tuning_curves_by_phase_1st[suff][uninfluenced_locs_in_base]
+                tuning_curves_by_phase_1st[suff][mask_neu]
             )
             tuning_curves_delayed_population_1st[suff] = tuning_curves_by_phase_1st[
                 suff
-            ][delayed_on_locs_in_base]
+            ][mask_del]
 
-            # Slicing second-half session matrices
             tuning_curves_on_population_2nd[suff] = tuning_curves_by_phase_2nd[suff][
-                on_locs_in_base
+                mask_on
             ]
             tuning_curves_off_population_2nd[suff] = tuning_curves_by_phase_2nd[suff][
-                off_locs_in_base
+                mask_off
             ]
             tuning_curves_uninfluenced_population_2nd[suff] = (
-                tuning_curves_by_phase_2nd[suff][uninfluenced_locs_in_base]
+                tuning_curves_by_phase_2nd[suff][mask_neu]
             )
             tuning_curves_delayed_population_2nd[suff] = tuning_curves_by_phase_2nd[
                 suff
-            ][delayed_on_locs_in_base]
+            ][mask_del]
 
         print("Pipeline run successfully completed.")
         return {
             "mouse_peths": mouse_peth_registry,
             "id_neurons_true_baseline": id_neurons_base,
             "sort_map_true_baseline": sort_map_base,
-            # Aligned Population ID lists
-            "id_neurons_on": on_neurons_aligned,
-            "id_neurons_off": off_neurons_aligned,
-            "id_neurons_uninfluenced": uninfluenced_neurons_aligned,
-            "id_neurons_nan": nan_neurons_aligned,
-            "id_neurons_delayed_on": delayed_on_neurons_aligned,
-            # Master Continuous Tuning Curve Block Lists
+            "id_neurons_on": np.array(global_on_ids),
+            "id_neurons_off": np.array(global_off_ids),
+            "id_neurons_uninfluenced": np.array(global_neu_ids),
+            "id_neurons_nan": np.array(global_nan_ids),
+            "id_neurons_delayed_on": np.array(global_del_ids),
             "tuning_curves_all_phases": tuning_curves_by_phase,
             "tuning_curves_all_phases_first_half": tuning_curves_by_phase_1st,
             "tuning_curves_all_phases_second_half": tuning_curves_by_phase_2nd,
-            # Full Phase Subpopulations
             "tuning_curves_on_subset": tuning_curves_on_population,
             "tuning_curves_off_subset": tuning_curves_off_population,
             "tuning_curves_uninfluenced_subset": tuning_curves_uninfluenced_population,
             "tuning_curves_nan_subset": tuning_curves_nan_population,
             "tuning_curves_delayed_on_subset": tuning_curves_delayed_population,
-            # First Half Subpopulations (Split Control)
             "tuning_curves_on_subset_first_half": tuning_curves_on_population_1st,
             "tuning_curves_off_subset_first_half": tuning_curves_off_population_1st,
             "tuning_curves_uninfluenced_subset_first_half": tuning_curves_uninfluenced_population_1st,
             "tuning_curves_delayed_on_subset_first_half": tuning_curves_delayed_population_1st,
-            # Second Half Subpopulations (Split Control)
             "tuning_curves_on_subset_second_half": tuning_curves_on_population_2nd,
             "tuning_curves_off_subset_second_half": tuning_curves_off_population_2nd,
             "tuning_curves_uninfluenced_subset_second_half": tuning_curves_uninfluenced_population_2nd,
@@ -10202,19 +11750,30 @@ class Results_Loader(TuningCurvesPlotter):
         use_speed_filter: bool = True,
         path: Optional[str] = None,
         reduce="mean",
+        metric="entropy",
+        direction="below",
         thresh=0.65,
         split_by: Optional[str] = None,
         redo: bool = False,
+        interactive: bool = False,
     ):
+        from itertools import combinations
+
+        from scipy.stats import wilcoxon
         from statannotations.Annotator import Annotator
 
         phase_order = ["training", "pre", "cond", "post"]
 
         reduce_func = getattr(np, f"nan{reduce}")
 
+        def safe_reduce(arr):
+            if arr.size == 0 or np.all(np.isnan(arr)):
+                return np.nan
+            return reduce_func(arr)
+
         def compute_row_metrics(row):
             # 1. Compute Model Prediction Errors
-            p_loss = np.array(row["predLoss"])
+            p_loss = np.array(row[metric])
             if dim == 1:
                 l_pred = np.array(row["linearPred"])
                 l_true = np.array(row["linearTrue"])
@@ -10229,28 +11788,60 @@ class Results_Loader(TuningCurvesPlotter):
                 p_true = np.array(row["featureTrue"][:, :dim])
                 error = np.linalg.norm(p_pred - p_true, axis=1)
 
-            loss_mask = (
-                p_loss >= thresh
-            )  # WARNING: we might need to change this to >= depending on how the threshold is defined
-            if loss_mask.sum() / loss_mask.shape[0] < 0.1:
+            loss_mask = p_loss >= thresh if direction == "above" else p_loss <= thresh
+            if loss_mask.size > 0 and (loss_mask.sum() / loss_mask.shape[0] < 0.1):
                 warn(
-                    f"Less than 10% of the data points are above the threshold {thresh} for mouse {row['mouse']}. This might lead to unreliable statistics. Do you need the threshold to be lower or higher? Consider adjusting the threshold or checking the data distribution. Is your predLoss metric supposed to be a probability or a loss value? If it's a probability, you might want to use <= instead of >=. If it's a loss value, then >= is correct. Please verify the definition of predLoss and the intended thresholding logic."
+                    f"Less than 10% of the data points are {direction} the threshold {thresh} for mouse {row['results'].mouse_name}. "
+                    "This might lead to unreliable statistics. Do you need the threshold to be lower or higher?"
                 )
             if use_speed_filter:
                 s_mask = np.array(row["speedMask"]).astype(bool)
-                err_unfiltered = reduce_func(error[s_mask])
-                err_filtered = reduce_func(error[s_mask & loss_mask])
+                err_unfiltered = safe_reduce(error[s_mask])
+                err_filtered = safe_reduce(error[s_mask & loss_mask])
             else:
-                err_unfiltered = reduce_func(error)
-                err_filtered = reduce_func(error[loss_mask])
+                err_unfiltered = safe_reduce(error)
+                err_filtered = safe_reduce(error[loss_mask])
 
-            # # 2. Compute Chance level for this specific row/mouse
-            # ch_mean, ch_med = self.compute_chance_level_for_row(
-            #     row, use_speed_filter=use_speed_filter, dim=dim
-            # )
-            # row_chance = ch_med if reduce == "median" else ch_mean
-            #
             return err_unfiltered, err_filtered
+
+        def get_valid_paired_stats(df_sub, candidate_pairs):
+            """
+            Aligns data by mouse_name for each candidate pair, drops mice missing
+            either condition, and computes paired Wilcoxon p-values on comparable mice.
+            """
+            pivoted = df_sub.pivot_table(
+                index="mouse_name",
+                columns=["phase", hue_col],
+                values=value_name,
+                aggfunc="first",
+                observed=False,
+            )
+            valid_pairs = []
+            pvalues = []
+
+            for pair in candidate_pairs:
+                col1, col2 = pair
+                if col1 not in pivoted.columns or col2 not in pivoted.columns:
+                    continue
+
+                # Keep only mice that have non-NaN values for BOTH conditions in this pair
+                paired_df = pivoted[[col1, col2]].dropna()
+                if len(paired_df) < 2:
+                    continue
+
+                diffs = paired_df[col1] - paired_df[col2]
+                if np.all(diffs == 0):
+                    pval = 1.0
+                else:
+                    try:
+                        _, pval = wilcoxon(paired_df[col1], paired_df[col2])
+                    except ValueError:
+                        continue
+
+                valid_pairs.append(pair)
+                pvalues.append(pval)
+
+            return valid_pairs, pvalues
 
         # Apply the function and split results into the dynamic columns
         result_cols = [
@@ -10263,25 +11854,18 @@ class Results_Loader(TuningCurvesPlotter):
                 compute_row_metrics, axis=1, result_type="expand"
             )
 
-        result_cols.append(
-            f"chance_{reduce}_{dim}d",
+        result_cols.append(f"chance_{reduce}_{dim}d")
+
+        prefix = "Mean" if reduce == "mean" else "Median"
+        value_name = (
+            f"{prefix} Linear Error" if dim == 1 else f"{prefix} Euclidean Error"
         )
-
-        if reduce == "mean":
-            prefix = "Mean"
-        else:
-            prefix = "Median"
-
-        if dim == 1:
-            value_name = f"{prefix} Linear Error"
-        else:
-            value_name = f"{prefix} Euclidean Error"
+        hue_col = f"Error Type {dim}d"
 
         # Keep split_by column in dataframe if it exists
         id_vars = ["mouse_name", "phase", "winMS"]
-        if (
-            split_by
-            and split_by in self.results_df.columns
+        if split_by and (
+            split_by in self.results_df.columns
             or split_by in self.results_df.index.names
         ):
             id_vars.append(split_by)
@@ -10292,11 +11876,85 @@ class Results_Loader(TuningCurvesPlotter):
             .reset_index(),
             id_vars=id_vars,
             value_vars=result_cols,
-            var_name=f"Error Type {dim}d",
+            var_name=hue_col,
             value_name=value_name,
         ).copy()
 
-        # Determine plotting layout based on split_by
+        # Enforce categorical ordering
+        to_plot["phase"] = pd.Categorical(
+            to_plot["phase"], categories=phase_order, ordered=True
+        )
+        to_plot = to_plot.sort_values(["mouse_name", "phase", hue_col]).reset_index(
+            drop=True
+        )
+
+        # ---------------------------------------------------------
+        # Interactive Mode (Plotly)
+        # ---------------------------------------------------------
+        if interactive:
+            import plotly.express as px
+
+            facet_col = split_by if (split_by and split_by in to_plot.columns) else None
+
+            fig = px.bar(
+                to_plot,
+                x="phase",
+                y=value_name,
+                color=hue_col,
+                facet_col=facet_col,
+                barmode="group",
+                category_orders={"phase": phase_order, hue_col: result_cols},
+                color_discrete_sequence=px.colors.qualitative.Set2,
+                opacity=0.35,
+            )
+
+            strip_fig = px.strip(
+                to_plot,
+                x="phase",
+                y=value_name,
+                color=hue_col,
+                facet_col=facet_col,
+                hover_name="mouse_name",
+                hover_data={
+                    "mouse_name": True,
+                    "phase": True,
+                    value_name: ":.3f",
+                    hue_col: True,
+                },
+                category_orders={"phase": phase_order, hue_col: result_cols},
+                color_discrete_sequence=px.colors.qualitative.Set2,
+            )
+
+            for trace in strip_fig.data:
+                trace.showlegend = False
+                trace.marker.update(
+                    size=8, line=dict(width=1, color="black"), opacity=0.8
+                )
+                fig.add_trace(trace)
+
+            y_min = to_plot[value_name].min()
+            y_max = to_plot[value_name].max()
+            yrange = [y_min - 0.1 * abs(y_min), y_max + 0.1 * abs(y_max)]
+            fig.update_yaxes(range=yrange)
+
+            fig.update_layout(
+                title=f"{value_name} by Phase (winMS={winMS})",
+                template="plotly_white",
+                legend_title_text=hue_col,
+                hovermode="closest",
+            )
+
+            if path is not None:
+                split_suffix = f"_split_by_{split_by}" if split_by else ""
+                filename_base = f"boxplot_{reduce}_lin_error_{thresh}_speed_{use_speed_filter}{split_suffix}_{winMS}_{dim}d"
+                fig.write_html(os.path.join(path, f"{filename_base}.html"))
+
+            fig.show()
+            return to_plot
+
+        # ---------------------------------------------------------
+        # Static Mode (Matplotlib / Seaborn)
+        # ---------------------------------------------------------
         if split_by and split_by in to_plot.columns:
             unique_splits = sorted(to_plot[split_by].dropna().unique())
             n_splits = len(unique_splits)
@@ -10311,14 +11969,14 @@ class Results_Loader(TuningCurvesPlotter):
             fig, ax = plt.subplots(figsize=(16, 9))
             axes = [ax]
 
-        # Loop through each subplot group
         for idx, split_val in enumerate(unique_splits):
             ax = axes[idx]
 
             if split_val is not None:
                 sub_data = to_plot[to_plot[split_by] == split_val].copy()
+                n_mice = sub_data["mouse_name"].nunique()
                 ax.set_title(
-                    f"{split_by}: {split_val} (n={sub_data[sub_data['phase'] == phase_order[0]].shape[0] / len(result_cols):.0f} mice)",
+                    f"{split_by}: {split_val} (n={n_mice} mice)",
                     fontsize=14,
                     fontweight="bold",
                 )
@@ -10333,7 +11991,8 @@ class Results_Loader(TuningCurvesPlotter):
                 data=sub_data,
                 x="phase",
                 y=value_name,
-                hue=f"Error Type {dim}d",
+                hue=hue_col,
+                hue_order=result_cols,
                 palette="Set2",
                 order=phase_order,
                 ax=ax,
@@ -10344,7 +12003,8 @@ class Results_Loader(TuningCurvesPlotter):
                 data=sub_data,
                 x="phase",
                 y=value_name,
-                hue=f"Error Type {dim}d",
+                hue=hue_col,
+                hue_order=result_cols,
                 palette="Set2",
                 order=phase_order,
                 dodge=True,
@@ -10356,52 +12016,56 @@ class Results_Loader(TuningCurvesPlotter):
                 size=10,
             )
 
-            # Statistical Annotations per subplot
-            pairs = [
+            # ---------------------------------------------------------
+            # Statistical Annotations per subplot (Pairwise-aligned by mouse)
+            # ---------------------------------------------------------
+            # 1. Within each phase: error vs filtered error
+            candidate_pairs = [
                 ((phase, result_cols[0]), (phase, result_cols[1]))
                 for phase in phase_order
             ]
 
-            try:
-                annotator = Annotator(
-                    ax,
-                    pairs,
-                    data=sub_data,
-                    x="phase",
-                    y=value_name,
-                    hue=f"Error Type {dim}d",
-                    order=phase_order,
-                )
-                annotator.configure(
-                    test="Wilcoxon", text_format="star", loc="inside", verbose=False
-                )
-                annotator.apply_and_annotate()
-            except Exception:
-                # Fallback if a specific subset doesn't have matching pairs for Wilcoxon
-                print(
-                    f"Skipping stats for {split_val} due to insufficient paired data."
-                )
+            # 2. If no split_by, also compare errors across phases
+            if split_val is None:
+                for err_col in result_cols[:2]:
+                    for p1, p2 in combinations(phase_order, 2):
+                        candidate_pairs.append(((p1, err_col), (p2, err_col)))
 
-            # Custom line connections per mouse
+            valid_pairs, pvalues = get_valid_paired_stats(sub_data, candidate_pairs)
+
+            if valid_pairs:
+                try:
+                    annotator = Annotator(
+                        ax,
+                        valid_pairs,
+                        data=sub_data,
+                        x="phase",
+                        y=value_name,
+                        hue=hue_col,
+                        order=phase_order,
+                        hue_order=result_cols,
+                    )
+                    annotator.configure(text_format="star", loc="inside", verbose=False)
+                    annotator.set_pvalues_and_annotate(pvalues)
+                except Exception as e:
+                    print(f"Skipping stats annotation for {split_val}: {e}")
+
             connect_points(
                 ax=ax,
                 df=sub_data,
                 x_col="phase",
                 y_col=value_name,
-                hue_col=f"Error Type {dim}d",
+                hue_col=hue_col,
                 id_col="mouse_name",
                 x_order=phase_order,
             )
 
-            # Handle axis labels cleanly across shared-Y subplots
             if idx > 0:
                 ax.set_ylabel("")
 
-            # Remove individual legends to avoid clutter; we will create one global legend
             if ax.get_legend():
                 ax.get_legend().remove()
 
-        # Build clean global legend from the last active axis
         all_handles, all_labels = axes[-1].get_legend_handles_labels()
         unique_labels, unique_handles = [], []
         for handle, label in zip(all_handles, all_labels):
@@ -10418,7 +12082,6 @@ class Results_Loader(TuningCurvesPlotter):
 
         fig.tight_layout()
 
-        # Handle adaptive saving format
         if path is not None:
             split_suffix = f"_split_by_{split_by}" if split_by else ""
             filename_base = f"boxplot_{reduce}_lin_error_{thresh}_speed_{use_speed_filter}{split_suffix}_{winMS}_{dim}d"
@@ -10818,29 +12481,51 @@ class Results_Loader(TuningCurvesPlotter):
         plt.show()
 
     def _compute_spatial_overprediction(
-        self, winMS, during, compute_type, input_type="2d"
+        self,
+        winMS: int,
+        during: str,
+        compute_type: str,
+        input_type="2d",
+        debug=False,
+        phase="cond",
+        which="ann",
     ):
         # Data collection list
         rows = []
         bins = 30
 
-        if input_type.lower() == "2d":
-            results_attr = "resultsNN_phase"
-        elif input_type.lower() == "logits":
-            results_attr = "resultsNN_phase_pkl"
+        if which == "ann":
+            if input_type.lower() == "2d":
+                results_attr = "resultsNN_phase"
+            elif input_type.lower() == "logits":
+                results_attr = "resultsNN_phase_pkl"
+            else:
+                raise ValueError("Invalid input_type. Use '2d' or 'logits'.")
+
+        elif which == "bayes":
+            if input_type.lower() == "2d":
+                results_attr = "resultsBayes_phase"
+            elif input_type.lower() == "logits":
+                raise ValueError(
+                    "Bayesian results are not compatible with logits input. Use '2d' instead."
+                )
         else:
-            raise ValueError("Invalid input_type. Use '2d' or 'logits'.")
+            raise ValueError("Invalid 'which' parameter. Use 'ann' or 'bayes'.")
 
         # Loop through your existing dataframe structure
         for (mouse_manipe, manipe), df in self.results_df.xs(
-            (winMS, "cond"), level=("winMS", "phase")
+            (winMS, phase), level=("winMS", "phase")
         ).groupby(by=["mouse_name", "manipe"]):
             results = df.iloc[0].results
             idWindow = results.timeWindows.index(winMS)
+            if input_type.lower() == "logits":
+                results.load_data(
+                    load_pickle=True, keys_to_load=["logits_hw", "times", "featureTrue"]
+                )
 
-            time = getattr(results, results_attr)["_cond"]["times"][idWindow].flatten()
+            time = df.iloc[0]["timeNN"].flatten().astype(np.float64)
             if during == "ripples":
-                events = results.DataHelper.get_ripples_epochs(before=0.07, after=0.07)
+                events = results.DataHelper.get_ripples_epochs(before=0.05, after=0.05)
             elif during == "freezing":
                 events = results.DataHelper.get_freeze_epochs()
             elif during == "stims":
@@ -10850,36 +12535,52 @@ class Results_Loader(TuningCurvesPlotter):
                     "Invalid 'during' parameter. Use 'ripples', 'freezing', or 'stims'."
                 )
 
-            if compute_type == "percentage":
-                true_pos2d = TsdFrame(
-                    t=time,
-                    d=getattr(results, results_attr)["_cond"]["featureTrue"][idWindow][
-                        :, :2
-                    ],
-                    columns=["x", "y"],
-                )
+            full_true_pos2d = TsdFrame(
+                t=time,
+                d=getattr(results, results_attr)[f"_{phase}"]["featureTrue"][idWindow][
+                    :, :2
+                ].astype(np.float32),
+                columns=["x", "y"],
+            )
+
+            if compute_type == "modulation_index":
+                true_pos2d = full_true_pos2d
             elif compute_type == "overprediction":
-                true_pos2d = TsdFrame(
-                    t=time,
-                    d=getattr(results, results_attr)["_cond"]["featureTrue"][idWindow][
-                        :, :2
-                    ],
-                    columns=["x", "y"],
-                ).restrict(events)
+                true_pos2d = full_true_pos2d.restrict(events)
+            else:
+                raise ValueError(
+                    "Invalid compute_type. Use 'modulation_index' or 'overprediction'."
+                )
 
             if input_type.lower() == "2d":
                 pred_pos2d = TsdFrame(
                     t=time,
-                    d=getattr(results, results_attr)["_cond"]["featurePred"][idWindow][
-                        :, :2
-                    ],
+                    d=getattr(results, results_attr)[f"_{phase}"]["featurePred"][
+                        idWindow
+                    ][:, :2].astype(np.float32),
                     columns=["x", "y"],
                 ).restrict(events)
             elif input_type.lower() == "logits":
+                logits_pred = getattr(results, results_attr)[f"_{phase}"]["logits_hw"][
+                    idWindow
+                ].astype(np.float32)
+                if len(logits_pred.shape) == 3:
+                    bins = logits_pred.shape[1]
+                elif len(logits_pred.shape) == 2:
+                    bins = int(logits_pred.shape[1] ** 0.5)
+                    logits_pred = logits_pred.reshape(logits_pred.shape[0], bins, bins)
+                else:
+                    raise ValueError(
+                        "Logits array must be 2D or 3D. Found shape: {}".format(
+                            logits_pred.shape
+                        )
+                    )
                 pred_pos2d = TsdTensor(
                     t=time,
-                    d=getattr(results, results_attr)["_cond"]["logits_hw"][idWindow],
+                    d=logits_pred,
                 ).restrict(events)
+            else:
+                raise ValueError("Invalid input_type. Use '2d' or 'logits'.")
 
             H_true, _, _ = np.histogram2d(
                 true_pos2d.values[:, 0],
@@ -10898,42 +12599,150 @@ class Results_Loader(TuningCurvesPlotter):
                 )
             elif input_type.lower() == "logits":
                 # we already have a 2D matrix of logits, so we can just use it directly its mean across the time dimension
-                H_pred = np.nanmean(pred_pos2d.values, axis=0)
+                # to compare for the whole sess, just apply softmax across grid dims
+                probs = softmax(
+                    pred_pos2d.values, axis=(1, 2)
+                )  # Apply softmax across the spatial bins
+                H_pred = np.nanmean(
+                    probs, axis=0
+                ).T  # Transpose to match the orientation of H_true
                 total_sum = np.nansum(H_pred)
                 if total_sum > 0:
                     H_pred = (
                         H_pred / total_sum
                     )  # Normalize to make it a probability distribution
+            else:
+                raise ValueError("Invalid input_type. Use '2d' or 'logits'.")
 
-            smooth_true = gaussian_filter_nan(H_true, (1.5, 2.5))
-            smooth_pred = gaussian_filter_nan(H_pred, (1.5, 2.5))
-            baseline = smooth_true.copy()
             allowed = results.get_allowed_mask_for_bin_size(
-                smooth_true.shape[0], smooth_true.shape[1]
+                H_true.shape[0], H_true.shape[1]
             ).T
-            smooth_true[~allowed] = np.nan
-            smooth_pred[~allowed] = np.nan
-            baseline[~allowed] = np.nan
+            smooth_true = topological_smooth(H_true, allowed, iterations=7)
+            smooth_pred = topological_smooth(H_pred, allowed, iterations=7)
+            baseline = smooth_true.copy()
 
             baseline = baseline / np.nansum(baseline)
             pred = smooth_pred / np.nansum(smooth_pred)
             eps = 1e-12
+            valid_data_mask = (baseline + pred) > 1e-3
 
-            if compute_type == "percentage":
+            if compute_type == "modulation_index":
                 final = (pred - baseline) / (pred + baseline + eps)
             elif compute_type == "overprediction":
                 final = pred - baseline
             else:
                 raise ValueError(
-                    "Invalid type specified. Use 'percentage' or 'overprediction'."
+                    "Invalid type specified. Use 'modulation_index' or 'overprediction'."
+                )
+            final[~valid_data_mask] = np.nan  # Mask out low-data regions
+
+            # =================================================================
+            # DEBUG PLOTTING BLOCK
+            # =================================================================
+            if debug:
+                # 1. Compute the full un-restricted baseline just for the first debug plot
+                full_H_true, _, _ = np.histogram2d(
+                    full_true_pos2d.values[:, 0],
+                    full_true_pos2d.values[:, 1],
+                    bins=bins,
+                    range=[[0, 1], [0, 1]],
+                    density=True,
+                )
+                full_smooth_true = topological_smooth(
+                    full_H_true, allowed, iterations=7
                 )
 
-            # --- NEW: Extract Group and Zone Data ---
-            # Adjust this string check to match how your PAG vs Control mice are named
+                # 2. Setup colors and figure
+                max_val = np.nanmax(np.abs(final))
+                if max_val == 0 or np.isnan(max_val):
+                    max_val = 1
+                div_norm = mcolors.TwoSlopeNorm(
+                    vmin=-max_val, vcenter=0.0, vmax=max_val
+                )
+
+                fig, axs = plt.subplots(1, 4, figsize=(16, 4))
+                axs = axs.ravel()
+
+                im0 = axs[0].imshow(
+                    full_smooth_true.T,
+                    extent=(0, 1, 0, 1),
+                    cmap="cmc.batlow",
+                    origin="lower",
+                )
+                axs[0].set_title(
+                    f"{mouse_manipe} - {which}\nTrue Pos (Full Cond) n={full_true_pos2d.shape[0]})"
+                )
+                fig.colorbar(im0, ax=axs[0], shrink=0.6)
+
+                events_H_true, _, _ = np.histogram2d(
+                    full_true_pos2d.restrict(events).values[:, 0],
+                    full_true_pos2d.restrict(events).values[:, 1],
+                    bins=bins,
+                    range=[[0, 1], [0, 1]],
+                    density=True,
+                )
+                events_smooth_true = topological_smooth(
+                    events_H_true, allowed, iterations=7
+                )
+
+                im1 = axs[1].imshow(
+                    events_smooth_true.T,
+                    extent=(0, 1, 0, 1),
+                    cmap="cmc.batlow",
+                    origin="lower",
+                )
+                axs[1].set_title(
+                    f"True Pos ({during}, n={full_true_pos2d.restrict(events).values.shape[0]})"
+                )
+                fig.colorbar(im1, ax=axs[1], shrink=0.6)
+
+                im2 = axs[2].imshow(
+                    smooth_pred.T,
+                    extent=(0, 1, 0, 1),
+                    cmap="cmc.batlow",
+                    origin="lower",
+                )
+                axs[2].set_title(f"Pred Pos ({during}, n={pred_pos2d.shape[0]})")
+                fig.colorbar(im2, ax=axs[2], shrink=0.6)
+
+                im3 = axs[3].imshow(
+                    final.T,
+                    extent=(0, 1, 0, 1),
+                    norm=div_norm,
+                    cmap="bwr",
+                    origin="lower",
+                )
+                axs[3].set_title(
+                    f"Difference Map ({compute_type})\nRed=Overpred, Blue=Under"
+                )
+                fig.colorbar(im3, ax=axs[3], shrink=0.6)
+
+                # 3. Draw ZONEDEF rectangles on ALL axes to verify alignment!
+                for ax in axs:
+                    ax.axis("off")
+                    for i, zone in enumerate(results.ZONEDEF):
+                        zone = np.array(zone)
+                        poly = Rectangle(
+                            (zone[0, 0], zone[1, 0]),
+                            width=zone[0, 1] - zone[0, 0],
+                            height=zone[1, 1] - zone[1, 0],
+                            alpha=0.8,
+                            fill=False,
+                            edgecolor=ZONE_COLORS[ZONELABELS[i]],
+                            linewidth=2,
+                            label=ZONELABELS[i],
+                            zorder=10,
+                        )
+                        ax.add_patch(poly)
+
+                plt.tight_layout()
+                plt.show()
+            # =================================================================
+
             group_label = manipe
 
             for i, label in enumerate(ZONELABELS):
-                x_lim, y_lim = ZONEDEF[i]
+                x_lim, y_lim = results.ZONEDEF[i]
 
                 # Map continuous spatial coordinates [0, 1] to matrix bin indices
                 x_start, x_end = int(x_lim[0] * bins), int(x_lim[1] * bins)
@@ -10948,6 +12757,7 @@ class Results_Loader(TuningCurvesPlotter):
                         "Group": group_label,
                         "Zone": label,
                         "Overprediction": mean_overpred,
+                        "Decoder": which.capitalize(),
                     }
                 )
 
@@ -10960,13 +12770,46 @@ class Results_Loader(TuningCurvesPlotter):
         self,
         winMS: int,
         during="ripples",
-        compute_type="percentage",
+        compute_type="modulation_index",
+        input_type="logits",
         text_format="star",
+        phase="cond",
+        which="ann",
         path: Optional[str] = None,
         interactive: bool = False,
+        debug: bool = False,
     ):
+        """
+        Plots the spatial overprediction bias per zone per experimental group.
+
+        Parameters:
+        ---------------------------------------------
+        - winMS: The time window in milliseconds to analyze. Should be one of the available window sizes in the results_d
+        - during: The behavioral epoch to analyze. Options are 'ripples', 'freezing', or 'stims'.
+        - compute_type: The type of computation to perform. Options are 'modulation_index' or 'overprediction'.
+            If 'modulation_index', the plot will show the normalized difference between predicted (during events) and true occupancy (during full sess).
+            If 'overprediction', the plot will show the raw difference between predicted and true occupancy specifically during the specified events.
+        - input_type: The type of input data to use. Options are '2d' or 'logits'.
+            If '2d', the function uses the 2D predicted positions.
+            If 'logits', the function uses the raw logits from the model.
+        - text_format: The format of the statistical annotation text. Default is 'star'.
+        - path: Optional path to save the generated plot. If None, the plot will not be saved.
+        - interactive: If True, generates an interactive Plotly plot. If False, generates a static Matplotlib/Seaborn plot.
+        - debug: If True, generates additional debug plots to visualize the true and predicted occupancy maps and their differences.
+
+
+        Returns:
+        ---------------------------------------------
+        - Displays the generated plot (either interactive or static) and optionally saves it to the specified path.
+        """
         df_zones = self._compute_spatial_overprediction(
-            winMS=winMS, compute_type=compute_type, during=during
+            winMS=winMS,
+            compute_type=compute_type,
+            during=during,
+            phase=phase,
+            input_type=input_type,
+            debug=debug,
+            which=which,
         )
 
         group_order = sorted(df_zones["Group"].unique())
@@ -11060,27 +12903,41 @@ class Results_Loader(TuningCurvesPlotter):
                 )
 
             # Global Layout Customization
+            title_text = f"Spatial {'Overprediction' if compute_type == 'overprediction' else 'Modulation'} Bias during Ripples ({winMS} ms)"
+
+            if compute_type == "modulation_index":
+                yaxis_title = (
+                    r"$\Delta of Modulation Bias "
+                    r"(\Delta = \frac{\mathrm{Pred}_{\mathrm{SWR}} - "
+                    r"\mathrm{True}_{\mathrm{cond}}}"
+                    r"{\mathrm{Pred}_{\mathrm{SWR}} + "
+                    r"\mathrm{True}_{\mathrm{cond}}})$"
+                )
+
+            elif compute_type == "overprediction":
+                yaxis_title = (
+                    r"$\Delta of Overprediction "
+                    r"(\Delta = \mathrm{Pred}_{\mathrm{SWR}} - "
+                    r"\mathrm{True}_{\mathrm{SWR}}$)"
+                )
+
             fig.update_layout(
-                title_text=f"Spatial Overprediction Bias during Ripples ({winMS} ms)",
+                title_text=title_text,
                 title_x=0.5,
                 title_font=dict(size=16),
                 template="plotly_white",
                 height=600,
                 width=300 * len(zones),
-                yaxis_title="Δ of Overprediction (Δ=Pred - True)",
+                yaxis_title=yaxis_title,
                 showlegend=True,
                 legend_title_text="Group",
             )
-
             # Clean up interactive tick angles across subplots
             for col_idx in range(1, len(zones) + 1):
                 fig.update_xaxes(tickangle=45, row=1, col=col_idx)
 
             fig.show()
 
-        # ----------------------------------------------------------------------
-        # PATH B: STATIC MATPLOTLIB + SEABORN PIPELINE (ORIGINAL)
-        # ----------------------------------------------------------------------
         else:
             from statannotations.Annotator import Annotator
 
@@ -11156,15 +13013,31 @@ class Results_Loader(TuningCurvesPlotter):
                 ax.set_xticklabels(ax.get_xticklabels(), rotation=45, ha="right")
 
                 if i == 0:
-                    ax.set_ylabel(r"$\Delta$ of Overprediction ($\Delta$=Pred - True)")
+                    if compute_type == "modulation_index":
+                        ax.set_ylabel(
+                            r"$\Delta$ of Modulation Bias "
+                            r"$(\Delta = \frac{\mathrm{Pred}_{\mathrm{SWR}} - "
+                            r"\mathrm{True}_{\mathrm{cond}}}"
+                            r"{\mathrm{Pred}_{\mathrm{SWR}} + "
+                            r"\mathrm{True}_{\mathrm{cond}}})$"
+                        )
+                    elif compute_type == "overprediction":
+                        ax.set_ylabel(
+                            r"$\Delta$ of Overprediction "
+                            r"$(\Delta = \mathrm{Pred}_{\mathrm{SWR}} - "
+                            r"\mathrm{True}_{\mathrm{SWR}})$"
+                        )
                 else:
                     ax.set_ylabel("")
 
             plt.suptitle(
-                f"Spatial Overprediction Bias during Ripples ({winMS} ms)",
+                f"Spatial "
+                f"{'Overprediction' if compute_type == 'overprediction' else 'Modulation'} "
+                f"Bias during Ripples ({winMS} ms) ({which.capitalize()} Decoder)",
                 fontsize=16,
                 y=1.05,
             )
+
             sns.despine()
             plt.tight_layout()
 
@@ -11173,20 +13046,18 @@ class Results_Loader(TuningCurvesPlotter):
                 plt.savefig(
                     os.path.join(
                         path,
-                        f"bias_during_{during}_by_manipe_{text_format}_{compute_type}_{winMS}ms.png",
+                        f"bias_during_{during}_by_manipe_{text_format}_{compute_type}_{winMS}ms_{which}.png",
                     ),
                     bbox_inches="tight",
                 )
             plt.show()
 
     def _compute_spatial_proportion(
-        self, winMS: int, during: str, input_type: str = "2d"
+        self, winMS: int, during: str, input_type: str = "2d", phase="cond"
     ):
         """Computes the proportion of discrete events (e.g., individual ripples)
-
-        whose average neural predictions fall within each defined spatial zone.
+        whose dominant neural predictions fall within each defined spatial zone.
         """
-
         rows = []
 
         if input_type.lower() == "2d":
@@ -11198,12 +13069,16 @@ class Results_Loader(TuningCurvesPlotter):
 
         # Loop through your existing dataframe structure grouped by mouse and manipulation
         for (mouse_manipe, manipe), df in self.results_df.xs(
-            (winMS, "cond"), level=("winMS", "phase")
+            (winMS, phase), level=("winMS", "phase")
         ).groupby(by=["mouse_name", "manipe"]):
             results = df.iloc[0].results
             idWindow = results.timeWindows.index(winMS)
 
-            time = getattr(results, results_attr)["_cond"]["times"][idWindow].flatten()
+            # Ensure logits are loaded into memory if needed
+            if input_type.lower() == "logits":
+                results.load_data(load_pickle=True, keys_to_load=["logits_hw", "times"])
+
+            time = df.iloc[0]["timeNN"].flatten().astype(np.float64)
 
             # Isolate the targeted event epochs
             if during == "ripples":
@@ -11217,16 +13092,37 @@ class Results_Loader(TuningCurvesPlotter):
                     "Invalid 'during' parameter. Use 'ripples', 'freezing', or 'stims'."
                 )
 
-            # Extract full 2D predicted positions array
-            pred_pos2d = TsdFrame(
-                t=time,
-                d=getattr(results, results_attr)["_cond"]["featurePred"][idWindow][
-                    :, :2
-                ],
-                columns=["x", "y"],
-            )
+            # --- Extract Predictions based on Input Type ---
+            if input_type.lower() == "2d":
+                pred_data = TsdFrame(
+                    t=time,
+                    d=getattr(results, results_attr)[f"_{phase}"]["featurePred"][
+                        idWindow
+                    ][:, :2],
+                    columns=["x", "y"],
+                )
+            elif input_type.lower() == "logits":
+                logits_pred = getattr(results, results_attr)[f"_{phase}"]["logits_hw"][
+                    idWindow
+                ].astype(np.float32)
 
-            events = events.intersect(pred_pos2d.time_support)
+                # Handle flattened vs 3D shapes
+                if len(logits_pred.shape) == 3:
+                    bins = logits_pred.shape[1]
+                elif len(logits_pred.shape) == 2:
+                    bins = int(logits_pred.shape[1] ** 0.5)
+                    logits_pred = logits_pred.reshape(logits_pred.shape[0], bins, bins)
+                else:
+                    raise ValueError(
+                        f"Logits array must be 2D or 3D. Found shape: {logits_pred.shape}"
+                    )
+
+                # Apply softmax to convert logits to probabilities, then build TsdTensor
+                probs = softmax(logits_pred, axis=(1, 2))
+                pred_data = TsdTensor(t=time, d=probs)
+
+            # Restrict events to only those where we have prediction support
+            events = events.intersect(pred_data.time_support)
             total_events = len(events)
 
             # Initialize counts for each zone to 0 for this session
@@ -11235,25 +13131,52 @@ class Results_Loader(TuningCurvesPlotter):
             if total_events > 0:
                 # Loop through each discrete interval (e.g., one specific ripple)
                 for event in events:
-                    # Extract positions decoded solely during this event
-                    event_pred = pred_pos2d.restrict(event)
-
+                    event_pred = pred_data.restrict(event)
                     if len(event_pred) == 0:
                         continue
 
-                    # Calculate the center of mass (mean trajectory) for this event
-                    mean_x = np.nanmean(event_pred.values[:, 0])
-                    mean_y = np.nanmean(event_pred.values[:, 1])
+                    # ========================================================
+                    # ZONE CLASSIFICATION LOGIC
+                    # ========================================================
+                    if input_type.lower() == "2d":
+                        # Legacy Center-of-Mass for 2D points
+                        mean_x = np.nanmean(event_pred.values[:, 0])
+                        mean_y = np.nanmean(event_pred.values[:, 1])
 
-                    # Check which defined bounding box contains this mean prediction
-                    for i, label in enumerate(ZONELABELS):
-                        x_lim, y_lim = ZONEDEF[i]
+                        for i, label in enumerate(ZONELABELS):
+                            x_lim, y_lim = results.ZONEDEF[i]
+                            if (x_lim[0] <= mean_x <= x_lim[1]) and (
+                                y_lim[0] <= mean_y <= y_lim[1]
+                            ):
+                                zone_counts[label] += 1
+                                break
 
-                        if (x_lim[0] <= mean_x <= x_lim[1]) and (
-                            y_lim[0] <= mean_y <= y_lim[1]
-                        ):
-                            zone_counts[label] += 1
-                            break  # Assumes zones are mutually exclusive; remove if they overlap
+                    elif input_type.lower() == "logits":
+                        # Dominant Probability Mass for sweeping replays
+                        # Average the probabilities across the event duration, and transpose to [X, Y]
+                        event_prob_map = np.nanmean(event_pred.values, axis=0).T
+
+                        best_zone = None
+                        max_mass = -1.0
+
+                        for i, label in enumerate(ZONELABELS):
+                            x_lim, y_lim = results.ZONEDEF[i]
+
+                            x_start, x_end = int(x_lim[0] * bins), int(x_lim[1] * bins)
+                            y_start, y_end = int(y_lim[0] * bins), int(y_lim[1] * bins)
+
+                            # Sum the total probability mass that fell into this specific zone
+                            zone_mass = np.nansum(
+                                event_prob_map[x_start:x_end, y_start:y_end]
+                            )
+
+                            # Determine the "winning" zone for this replay
+                            if zone_mass > max_mass:
+                                max_mass = zone_mass
+                                best_zone = label
+
+                        if best_zone is not None:
+                            zone_counts[best_zone] += 1
 
             # Package statistics for long-form DataFrame conversion
             group_label = manipe
@@ -11267,7 +13190,7 @@ class Results_Loader(TuningCurvesPlotter):
                         "Mouse": mouse_manipe,
                         "Group": group_label,
                         "Zone": label,
-                        "Proportion": proportion,  # e.g., 0.50 means 50% of events landed here
+                        "Proportion": proportion,
                         "Total_Events": total_events,
                     }
                 )
@@ -11280,16 +13203,19 @@ class Results_Loader(TuningCurvesPlotter):
         self,
         winMS: int,
         during: str = "ripples",
+        phase: str = "cond",
+        input_type: str = "logits",  # Changed default to logits to leverage replay capability
         text_format: str = "star",
         path: Optional[str] = None,
     ):
-        """Generates a multi-panel boxplot comparing the event prediction proportions
-
+        """Generates a multi-panel boxplot comparing the discrete event prediction proportions
         across zones and animal groups.
         """
 
         # Fetch data processed by the updated event-counting logic
-        df_zones = self._compute_spatial_proportion(winMS=winMS, during=during)
+        df_zones = self._compute_spatial_proportion(
+            winMS=winMS, during=during, input_type=input_type, phase=phase
+        )
 
         # Sort the manipulation groups consistently
         group_order = sorted(df_zones["Group"].unique())
@@ -11336,31 +13262,32 @@ class Results_Loader(TuningCurvesPlotter):
             )
 
             # --- Statistical Testing Setup ---
-            # Automatically parse groups to compare against your targeted "PAG" category
             other_groups = [g for g in group_order if g != "PAG"]
             box_pairs = [("PAG", other) for other in other_groups]
 
-            # Adding your specific hardcoded comparison baseline if both items are present
             if "MFB" in group_order and "Known" in group_order:
                 box_pairs.append(("MFB", "Known"))
 
             if len(zone_data) > 0 and len(group_order) > 1:
-                annotator = Annotator(
-                    ax,
-                    box_pairs,
-                    data=zone_data,
-                    x="Group",
-                    y="Proportion",
-                    order=group_order,
-                )
-                annotator.configure(
-                    test="t-test_ind",
-                    text_format=text_format,
-                    loc="inside",
-                    comparisons_correction="Bonferroni",  # Corrects across your comparisons
-                    hide_non_significant=True,
-                )
-                annotator.apply_and_annotate()
+                try:
+                    annotator = Annotator(
+                        ax,
+                        box_pairs,
+                        data=zone_data,
+                        x="Group",
+                        y="Proportion",
+                        order=group_order,
+                    )
+                    annotator.configure(
+                        test="t-test_ind",
+                        text_format=text_format,
+                        loc="inside",
+                        comparisons_correction="Bonferroni",
+                        hide_non_significant=True,
+                    )
+                    annotator.apply_and_annotate()
+                except Exception:
+                    pass
 
             # Individual subplot formatting tweaks
             ax.set_title(f"{zone} Zone", fontsize=14, fontweight="bold")
@@ -11369,14 +13296,13 @@ class Results_Loader(TuningCurvesPlotter):
                 ax.get_xticklabels(), rotation=45, ha="right", fontsize=11
             )
 
-            # Clean up shared y labels and force scale to absolute bounds [0, 1]
             if i == 0:
-                ax.set_ylabel("Proportion of Events", fontsize=12)
+                ax.set_ylabel("Proportion of Discrete Events", fontsize=12)
             else:
                 ax.set_ylabel("")
 
         plt.suptitle(
-            f"Proportion of Decoded Predictions per Spatial Zone during {during.capitalize()}",
+            f"Proportion of Replays Dominated by Spatial Zones during {during.capitalize()}",
             fontsize=16,
             y=1.02,
             fontweight="bold",
@@ -11384,20 +13310,15 @@ class Results_Loader(TuningCurvesPlotter):
         sns.despine()
         plt.tight_layout()
 
-        # Handle exporting plots securely
         if path is not None:
             os.makedirs(path, exist_ok=True)
             filename = (
                 f"event_proportion_during_{during}_by_manipe_{text_format}_{winMS}ms"
             )
             plt.savefig(
-                os.path.join(path, filename + ".png"),
-                dpi=300,
-                bbox_inches="tight",
+                os.path.join(path, filename + ".png"), dpi=300, bbox_inches="tight"
             )
-            plt.savefig(
-                os.path.join(path, filename + ".svg"),
-            )
+            plt.savefig(os.path.join(path, filename + ".svg"))
 
         plt.show()
 
@@ -11746,6 +13667,7 @@ class Results_Loader(TuningCurvesPlotter):
         subpre: Optional[str] = None,
         subpost: Optional[str] = None,
         zone: str = "Shock",
+        num_sess: int = 4,
         compute_type: str = "relative",
     ):
         """Extracts Kudrimoti EV metrics and correlates them with differences
@@ -11790,7 +13712,7 @@ class Results_Loader(TuningCurvesPlotter):
                     session_type="TestPre", zone=zone
                 )
                 occup_post = results.DataHelper.get_zone_occupancy(
-                    session_type="TestPost", zone=zone
+                    session_type="TestPost", zone=zone, num_sess=num_sess
                 )
 
                 latency_pre = results.DataHelper.get_first_entry_latency(
@@ -11799,7 +13721,10 @@ class Results_Loader(TuningCurvesPlotter):
                     max_duration=600,
                 )
                 latency_post = results.DataHelper.get_first_entry_latency(
-                    session_type="TestPost", zone=zone, max_duration=600
+                    session_type="TestPost",
+                    zone=zone,
+                    max_duration=600,
+                    num_sess=num_sess,
                 )
 
                 pos_xy = results.DataHelper.old_positions[:, :2]
@@ -11843,6 +13768,7 @@ class Results_Loader(TuningCurvesPlotter):
                         "Delta_Latency": diff_latency,
                         "Delta_Thigmotaxis_Cond": diff_thigmo_cond,
                         "Delta_Thigmotaxis_Post": diff_thigmo_post,
+                        "Number_of_Sessions": num_sess,
                     }
                 )
             except ValueError as e:
@@ -11879,6 +13805,12 @@ class Results_Loader(TuningCurvesPlotter):
                 continue
 
             results: Mouse_Results = df_session.iloc[0].results
+            try:
+                x_lim, y_lim = results.ZONEDEF[zone_idx]
+            except Exception:
+                print(
+                    f"Warning: Could not retrieve zone limits for {zone} in mouse {mouse_name}. Using default ZONEDEF values."
+                )
             data_helper = results.DataHelper
 
             # Setup subplots for side-by-side session inspection (Pre vs Post)
@@ -12138,6 +14070,7 @@ class Results_Loader(TuningCurvesPlotter):
         winMS=100,
         task_phase="cond",
         zone: str = "Shock",
+        num_sess: int = 2,
         subtask: Optional[str] = None,
         subsleep: Optional[str] = None,
         compute_type: str = "relative",
@@ -12157,6 +14090,7 @@ class Results_Loader(TuningCurvesPlotter):
             subtask=subtask,
             subsleep=subsleep,
             compute_type=compute_type,
+            num_sess=num_sess,
         )
 
         if df_corr.empty or len(df_corr) < 3:
@@ -12286,7 +14220,7 @@ class Results_Loader(TuningCurvesPlotter):
         )
 
         plt.suptitle(
-            f"Relationship between neural reactivations and {zone} behaviour (Phase: {task_phase.upper()} {subtask if subtask else ''} {subsleep if subsleep else ''})",
+            f"Relationship between neural reactivations and {zone} behaviour (Phase: {task_phase.upper()} {subtask if subtask else ''} {subsleep if subsleep else ''}) | Num sess = {num_sess}",
             fontsize=15,
             fontweight="bold",
             y=1.02,
@@ -12296,7 +14230,7 @@ class Results_Loader(TuningCurvesPlotter):
 
         if save_path:
             os.makedirs(save_path, exist_ok=True)
-            filename = f"EV_behavior_group_corr_{task_phase}{'_' + subtask if subtask else ''}{'_' + subsleep if subsleep else ''}_{winMS}ms_{compute_type}_{model_name}"
+            filename = f"EV_behavior_group_corr_{task_phase}{'_' + subtask if subtask else ''}{'_' + subsleep if subsleep else ''}_{winMS}ms_{compute_type}_{model_name}_numSess_{num_sess}"
             fig.savefig(
                 os.path.join(save_path, filename + ".png"),
                 dpi=300,
@@ -12758,7 +14692,7 @@ class Results_Loader(TuningCurvesPlotter):
             )
             q_tsd = TsGroup(
                 {
-                    num: results.DataHelper.get_spike_data()[id]
+                    id: results.DataHelper.get_spike_data()[id]
                     for num, id in enumerate(session_dict["cell_ids"])
                 }
             ).count(session_dict["match_winMS"] / 1000)
@@ -12871,11 +14805,15 @@ class Results_Loader(TuningCurvesPlotter):
             if len(s_key.split("_")) < 2:
                 print(f"Skipping session key {s_key} due to unexpected format.")
                 continue
-            try:
-                mouse_name, group_label = s_key.split("_")
-            except ValueError:
-                mouse_name, expindex, group_label = s_key.split("_")
-                mouse_name = f"{mouse_name}_{expindex}"
+            mouse_name, group_label = _parse_session_key(s_key)
+            if (
+                mouse_name is None
+                or group_label is None
+                or mouse_name
+                not in self.results_df.index.get_level_values("mouse_name")
+            ):
+                print(f"Skipping session key {s_key} due to parsing issues.")
+                continue
 
             for t_idx in range(num_templates):
                 rs_tsd = data["rs"][t_idx]
@@ -12952,7 +14890,6 @@ class Results_Loader(TuningCurvesPlotter):
         broken down by your physical ZONEDEF boundaries.
         """
 
-        AssemblyReactivationPipeline()
         df_mig = self.compute_assembly_zone_migration(
             winMS=winMS, match_winMS=match_winMS, template_period=template_period
         )
@@ -13008,6 +14945,7 @@ class Results_Loader(TuningCurvesPlotter):
     def plot_comprehensive_summary_matrix(
         self,
         winMS=100,
+        num_sess: int = 2,
         row_configs: Optional[list] = None,
         save_path: Optional[str] = None,
     ):
@@ -13171,6 +15109,7 @@ class Results_Loader(TuningCurvesPlotter):
                 winMS=winMS,
                 task_phase=task_phase,
                 subtask=subtask,
+                num_sess=num_sess,
                 pre_phase=pre_phase,
                 post_phase=post_phase,
                 subpre=subpre,
@@ -13359,11 +15298,15 @@ class Results_Loader(TuningCurvesPlotter):
             if len(s_key.split("_")) < 2:
                 print(f"Skipping session key {s_key} due to unexpected format.")
                 continue
-            try:
-                mouse_name, group_label = s_key.split("_")
-            except ValueError:
-                mouse_name, expindex, group_label = s_key.split("_")
-                mouse_name = f"{mouse_name}_{expindex}"
+            mouse_name, group_label = _parse_session_key(s_key)
+            if (
+                mouse_name is None
+                or group_label is None
+                or mouse_name
+                not in self.results_df.index.get_level_values("mouse_name")
+            ):
+                print(f"Skipping session key {s_key} due to parsing issues.")
+                continue
 
             # Filter out non-target groups (e.g., Controls or other manipulations)
             if group_label not in target_groups:
@@ -13880,7 +15823,7 @@ class Results_Loader(TuningCurvesPlotter):
             )
             q_tsd = TsGroup(
                 {
-                    num: results.DataHelper.get_spike_data()[id]
+                    id: results.DataHelper.get_spike_data()[id]
                     for num, id in enumerate(data["cell_ids"])
                 }
             ).count(data["match_winMS"] / 1000)
@@ -14424,7 +16367,7 @@ class Results_Loader(TuningCurvesPlotter):
             )
             q_tsd = TsGroup(
                 {
-                    num: results.DataHelper.get_spike_data()[id]
+                    id: results.DataHelper.get_spike_data()[id]
                     for num, id in enumerate(data["cell_ids"])
                 }
             ).count(data["match_winMS"] / 1000)
@@ -14756,7 +16699,7 @@ class Results_Loader(TuningCurvesPlotter):
             )
             q_tsd = TsGroup(
                 {
-                    num: results.DataHelper.get_spike_data()[id]
+                    id: results.DataHelper.get_spike_data()[id]
                     for num, id in enumerate(data["cell_ids"])
                 }
             ).count(data["match_winMS"] / 1000)
@@ -14842,7 +16785,7 @@ class Results_Loader(TuningCurvesPlotter):
     def compute_reactivation(self, **kwargs) -> Dict[str, Any]:
         pipeline = AssemblyReactivationPipeline()
         return pipeline.compute_assembly_reactivation(
-            results_df=self.results_df, **kwargs
+            results_df=kwargs.pop("results_df", self.results_df), **kwargs
         )
 
     def compute_latent_reactivation(self, **kwargs) -> Dict[str, Any]:
@@ -14898,6 +16841,18 @@ class Results_Loader(TuningCurvesPlotter):
 
         rows = []
         for s_key in session_keys:
+            if len(s_key.split("_")) < 2:
+                print(f"Skipping session key {s_key} due to unexpected format.")
+                continue
+            mouse_name, group_label = _parse_session_key(s_key)
+            if (
+                mouse_name is None
+                or group_label is None
+                or mouse_name
+                not in self.results_df.index.get_level_values("mouse_name")
+            ):
+                print(f"Skipping session key {s_key} due to parsing issues.")
+                continue
             s_data = all_session_data[s_key]
             summaries = s_data.get("summaries", {})
 
@@ -15111,12 +17066,12 @@ class Results_Loader(TuningCurvesPlotter):
         select_post="post_sleep",
         select_post_sub=None,
         rs_metric="rate",
-        threshold_sd=1.5,
+        threshold_sd=DEFAULT_THRESHOLD_SD,
         threshold_val=None,
         min_members=3,
         force_members=None,
         map_type="rs_peaks",  # or "weights" or "rs_continuous"
-        map_epoch="all_no_ripples",
+        map_epoch="mov",
         n_bins_2d=20,
         save_dir: Optional[str] = None,
         zone_def=ZONEDEF,
@@ -15172,46 +17127,6 @@ class Results_Loader(TuningCurvesPlotter):
                     combined = combined.intersect(current)
             return combined
 
-        def compute_benchenane_rate(rs_tsd, epoch, threshold):
-            if epoch is None or len(epoch) == 0:
-                return np.nan
-            restricted = rs_tsd.restrict(epoch)
-            vals = restricted.values
-            if len(vals) < 3:
-                return np.nan
-            dt = np.median(np.diff(restricted.times()))
-            min_distance = max(1, int(0.1 / dt))
-            peaks, _ = find_peaks(vals, height=threshold, distance=min_distance)
-            tot_time_sec = np.sum([en - st for st, en in zip(epoch.start, epoch.end)])
-            return len(peaks) / tot_time_sec if tot_time_sec > 0 else np.nan
-
-        def compute_rs_feature(rs_tsd, epoch, baseline_tsd=None):
-            if epoch is None or len(epoch) == 0:
-                return np.nan
-            vals = rs_tsd.restrict(epoch).values
-            if len(vals) == 0:
-                return np.nan
-
-            if rs_metric == "rate":
-                if threshold_val is not None:
-                    th = threshold_val
-                else:
-                    base_vals = (
-                        baseline_tsd.values if baseline_tsd is not None else vals
-                    )
-                    th = np.nanmean(base_vals) + threshold_sd * np.nanstd(base_vals)
-                return compute_benchenane_rate(rs_tsd, epoch, threshold=th)
-            elif rs_metric == "mean":
-                return float(np.mean(vals))
-            elif rs_metric == "median":
-                return float(np.median(vals))
-            elif rs_metric == "max":
-                return float(np.max(vals))
-            else:
-                raise ValueError(
-                    f"Unknown rs metric {rs_metric}. Was expecting one of 'rate', 'mean', 'median', 'max'."
-                )
-
         # ---------------------------------------------------------------------
         # 1. DATA EXTRACTION & SPATIAL ZONE MAPPING
         # ---------------------------------------------------------------------
@@ -15247,7 +17162,9 @@ class Results_Loader(TuningCurvesPlotter):
                         session_type="TestPost", zone=zone
                     )
                     delta_lat = lat_post - lat_pre
-                    delta_occ = occ_post - occ_pre
+                    delta_occ = (
+                        (occ_post - occ_pre) / occ_pre if occ_pre > 0 else np.nan
+                    )
                 except Exception:
                     print(
                         f"Warning: Could not compute latency/occupancy for {session_id}. Skipping."
@@ -15293,10 +17210,20 @@ class Results_Loader(TuningCurvesPlotter):
                             continue
 
                     metric_pre = compute_rs_feature(
-                        rs_tsd, ep_sel_pre, baseline_tsd=rs_tsd.restrict(ep_sel_pre)
+                        rs_tsd,
+                        ep_sel_pre,
+                        rs_metric,
+                        threshold_val=threshold_val,
+                        threshold_sd=threshold_sd,
+                        baseline_tsd=rs_tsd.restrict(ep_sel_pre),
                     )
                     metric_post = compute_rs_feature(
-                        rs_tsd, ep_sel_post, baseline_tsd=rs_tsd.restrict(ep_sel_pre)
+                        rs_tsd,
+                        ep_sel_post,
+                        rs_metric,
+                        threshold_val=threshold_val,
+                        threshold_sd=threshold_sd,
+                        baseline_tsd=rs_tsd.restrict(ep_sel_pre),
                     )
 
                     if pd.isna(metric_pre) or pd.isna(metric_post):
@@ -15325,9 +17252,10 @@ class Results_Loader(TuningCurvesPlotter):
                     .union(results.cond)
                 )
                 if map_epoch == "mov":
-                    target_ep = hab_pre_ep.intersect(
-                        results.DataHelper.get_mov_epochs()
-                    )
+                    mov_epochs = results.DataHelper.get_mov_epochs()
+
+                    target_ep = hab_pre_ep.intersect(mov_epochs)
+
                 elif map_epoch == "all_no_ripples":
                     target_ep = hab_pre_ep.set_diff(
                         results.DataHelper.get_ripples_epochs(before=0.1, after=0.1)
@@ -15388,7 +17316,7 @@ class Results_Loader(TuningCurvesPlotter):
                     if len(members_idx) > 0:
                         q_tsd = TsGroup(
                             {
-                                num: results.DataHelper.get_spike_data()[id]
+                                id: results.DataHelper.get_spike_data()[id]
                                 for num, id in enumerate(data["cell_ids"])
                             }
                         ).count(0.01)
@@ -15533,7 +17461,7 @@ class Results_Loader(TuningCurvesPlotter):
                         ax.legend(handles=leg_patches, loc="best", fontsize=9)
 
                     ax.set_title(
-                        f"{z_label} Zone", fontweight="bold", color=zone_colors[col_idx]
+                        f"{z_label} Zone", fontweight="bold", color=zone_colors[z_label]
                     )
                     ax.set_xlabel(f"Norm. Activity in {z_label}")
                     ax.set_ylabel(y_label if col_idx == 0 else "")
@@ -15570,14 +17498,14 @@ class Results_Loader(TuningCurvesPlotter):
         sleep_phase="post_sleep",
         sleep_sub="sws",
         rs_metric="rate",
-        threshold_sd=5,
+        threshold_sd=DEFAULT_THRESHOLD_SD,
         threshold_val=None,
         example_mouse=None,
         min_members=3,
         force_members=None,
         plot_individual_maps=True,
-        map_type="rs_peak",  # or "weights" or "rs_continuous"
-        map_epoch="all_no_ripples",
+        map_type="rs_peaks",  # or "weights" or "rs_continuous"
+        map_epoch="mov",
         save_dir: Optional[str] = None,
     ):
         """
@@ -15675,55 +17603,9 @@ class Results_Loader(TuningCurvesPlotter):
                     combined = combined.intersect(current)
             return combined
 
-        def compute_benchenane_rate(rs_tsd, epoch, threshold):
-            if epoch is None or len(epoch) == 0:
-                return np.nan
-            restricted = rs_tsd.restrict(epoch)
-            vals = restricted.values
-            if len(vals) < 3:
-                return np.nan
-
-            dt = np.median(np.diff(restricted.times()))
-            min_distance = max(1, int(0.1 / dt))
-            peaks, _ = find_peaks(vals, height=threshold, distance=min_distance)
-
-            tot_time_sec = np.sum([en - st for st, en in zip(epoch.start, epoch.end)])
-            if tot_time_sec <= 0:
-                return np.nan
-
-            return len(peaks) / tot_time_sec
-
-        def compute_rs_feature(rs_tsd, epoch, baseline_tsd=None):
-            if epoch is None or len(epoch) == 0:
-                return np.nan
-            vals = rs_tsd.restrict(epoch).values
-            if len(vals) == 0:
-                return np.nan
-
-            if rs_metric == "rate":
-                if threshold_val is not None:
-                    th = threshold_val
-                else:
-                    base_vals = (
-                        baseline_tsd.values if baseline_tsd is not None else vals
-                    )
-                    th = np.nanmean(base_vals) + threshold_sd * np.nanstd(base_vals)
-                return compute_benchenane_rate(rs_tsd, epoch, threshold=th)
-            elif rs_metric == "mean":
-                return float(np.mean(vals))
-            elif rs_metric == "median":
-                return float(np.median(vals))
-            elif rs_metric == "max":
-                return float(np.max(vals))
-            elif rs_metric.startswith("p"):
-                perc = float(rs_metric[1:])
-                return float(np.percentile(vals, perc))
-            else:
-                return float(np.mean(vals))
-
         example_plotted = False
-
         full_spatial_maps_by_group = []
+
         for d_idx, dict_name in enumerate(dict_names):
             r_dict = dict_list[d_idx]
             scatter_data = []
@@ -15761,7 +17643,9 @@ class Results_Loader(TuningCurvesPlotter):
                         session_type="TestPost", zone=zone
                     )
                     delta_lat = lat_post - lat_pre
-                    delta_occ = occ_post - occ_pre
+                    delta_occ = (
+                        (occ_post - occ_pre) / occ_pre if occ_pre > 0 else np.nan
+                    )
                 except Exception as e:
                     print(
                         f"Warning: Could not compute latency/occupancy for {session_id} because of {e}. Skipping."
@@ -15800,7 +17684,6 @@ class Results_Loader(TuningCurvesPlotter):
                     continue
 
                 all_weights = data["eigenvectors"]
-
                 best_pc = None
                 best_delta_rs = -np.inf
                 best_w = None
@@ -15828,17 +17711,26 @@ class Results_Loader(TuningCurvesPlotter):
                         else:
                             if np.sum(w > th_w) < 3:
                                 continue
-                            # just take the members that do respect the threshold
                             warn(
                                 f"Warning: Session {session_id}, PC {t_idx} has fewer than {min_members} members above threshold. Adjusting min_members to {np.sum(w > th_w)}."
                             )
                             min_members = np.sum(w > th_w)
 
                     metric_pre = compute_rs_feature(
-                        rs_tsd, ep_sel_pre, baseline_tsd=rs_tsd.restrict(ep_sel_pre)
+                        rs_tsd,
+                        ep_sel_pre,
+                        rs_metric,
+                        threshold_val=threshold_val,
+                        threshold_sd=threshold_sd,
+                        baseline_tsd=rs_tsd.restrict(ep_sel_pre),
                     )
                     metric_post = compute_rs_feature(
-                        rs_tsd, ep_sel_post, baseline_tsd=rs_tsd.restrict(ep_sel_pre)
+                        rs_tsd,
+                        ep_sel_post,
+                        rs_metric,
+                        threshold_val=threshold_val,
+                        threshold_sd=threshold_sd,
+                        baseline_tsd=rs_tsd.restrict(ep_sel_pre),
                     )
                     delta_rs = metric_post - metric_pre
                     if delta_rs > best_delta_rs:
@@ -15855,10 +17747,20 @@ class Results_Loader(TuningCurvesPlotter):
                 )
 
                 score_awake = compute_rs_feature(
-                    best_rs_tsd, ep_awake, baseline_tsd=base_tsd_for_th
+                    best_rs_tsd,
+                    ep_awake,
+                    rs_metric,
+                    threshold_val=threshold_val,
+                    threshold_sd=threshold_sd,
+                    baseline_tsd=base_tsd_for_th,
                 )
                 score_sleep = compute_rs_feature(
-                    best_rs_tsd, ep_sleep, baseline_tsd=base_tsd_for_th
+                    best_rs_tsd,
+                    ep_sleep,
+                    rs_metric,
+                    threshold_val=threshold_val,
+                    threshold_sd=threshold_sd,
+                    baseline_tsd=base_tsd_for_th,
                 )
 
                 scatter_data.append(
@@ -15876,12 +17778,29 @@ class Results_Loader(TuningCurvesPlotter):
                 # 2D Place Fields / RS Event Heatmaps
                 # ---------------------------------------------------------
                 try:
-                    # 1. Define Target Epoch (Movement vs Rest)
                     hab_pre_ep = results.hab.union(results.full_pre).union(results.pre)
                     if map_epoch == "mov":
-                        target_ep = hab_pre_ep.intersect(
-                            results.DataHelper.get_mov_epochs()
+                        t = results.DataHelper.fullBehavior["positionTime"].flatten()
+                        d = results.DataHelper.fullBehavior["Speed"].flatten()
+                        if t.shape[0] == d.shape[0] + 1:
+                            t = t[1:]  # Align time and speed arrays if needed
+                        speed_tsd = TsdFrame(t=t, d=d)
+                        speed_df = speed_tsd.as_dataframe()
+                        rolling_median = speed_df.rolling(
+                            window=5, center=True, min_periods=1
+                        ).median()
+                        smoothed_speed = Tsd(
+                            rolling_median.index.values,
+                            rolling_median.values.flatten(),
+                            time_support=speed_tsd.time_support,
                         )
+                        mov_epochs = (
+                            smoothed_speed.threshold(3, "aboveequal")
+                            .time_support.merge_close_intervals(0.2)
+                            .drop_short_intervals(1)
+                        )
+
+                        target_ep = hab_pre_ep.intersect(mov_epochs)
                     elif map_epoch == "all":
                         target_ep = hab_pre_ep
                     elif map_epoch == "all_no_ripples":
@@ -15890,7 +17809,7 @@ class Results_Loader(TuningCurvesPlotter):
                         ).set_diff(results.DataHelper.get_freeze_epochs())
                     else:
                         raise ValueError(
-                            f"Unknown map_epoch {map_epoch}: can use either 'mov' or 'all'"
+                            f"Unknown map_epoch {map_epoch}: can use either 'mov', 'all', or 'all_no_ripples'"
                         )
 
                     pos_tsd = TsdFrame(
@@ -15902,17 +17821,14 @@ class Results_Loader(TuningCurvesPlotter):
                     assembly_rate_map = None
 
                     if map_type == "weights":
-                        # --- MODE A: Weighted Place Field of Assembly Members ---
                         members_idx = np.where(best_w > th_w)[0]
                         if len(members_idx) > 0:
                             q_tsd = TsGroup(
                                 {
-                                    num: results.DataHelper.get_spike_data()[id]
-                                    for num, id in enumerate(data["cell_ids"])
+                                    id: results.DataHelper.get_spike_data()[id]
+                                    for id in data["cell_ids"]
                                 }
-                            ).count(
-                                0.01
-                            )  # mimicks compute_assembly_reactivation filtering pipeline, but allows for finer temporal resolution.
+                            ).count(0.01)
                             ts_dict_core = {}
                             for m_i in members_idx:
                                 spks_idx = q_tsd.values[:, m_i] > 0
@@ -15920,7 +17836,6 @@ class Results_Loader(TuningCurvesPlotter):
 
                             if len(ts_dict_core) > 0:
                                 tsgroup_core = TsGroup(ts_dict_core)
-
                                 tc_2d = compute_tuning_curves(
                                     data=tsgroup_core,
                                     features=pos_tsd,
@@ -15932,7 +17847,6 @@ class Results_Loader(TuningCurvesPlotter):
                                 tc_2d.values = gaussian_filter_nan(
                                     tc_2d.values, sigma=(0, 1, 1)
                                 )
-
                                 tc_2d.values[
                                     :,
                                     ~results.get_allowed_mask_for_bin_size(
@@ -15960,14 +17874,12 @@ class Results_Loader(TuningCurvesPlotter):
                                     assembly_rate_map /= w_sum
 
                     elif map_type == "rs_peaks":
-                        # --- MODE B: Place Field of Reactivation Events ---
                         benchenane_th = np.nanmean(
                             base_tsd_for_th.values
                         ) + threshold_sd * np.nanstd(base_tsd_for_th.values)
                         rs_target = best_rs_tsd.restrict(target_ep)
 
                         if len(rs_target) > 0:
-                            # Extract discrete events to map as "spikes"
                             dt = np.median(np.diff(rs_target.times()))
                             min_distance = max(1, int(0.1 / dt))
                             peak_idxs, _ = find_peaks(
@@ -15977,10 +17889,8 @@ class Results_Loader(TuningCurvesPlotter):
                             )
 
                             if len(peak_idxs) > 5:
-                                # we'd like at least 5 samples to compute a map, otherwise it's too sparse
                                 peak_times = rs_target.times()[peak_idxs]
                                 rs_events = TsGroup({0: Ts(t=peak_times)})
-
                                 tc_2d = compute_tuning_curves(
                                     data=rs_events,
                                     features=pos_tsd,
@@ -15992,21 +17902,20 @@ class Results_Loader(TuningCurvesPlotter):
                                 tc_2d.values = gaussian_filter_nan(
                                     tc_2d.values, sigma=(0, 1, 1)
                                 )
-
                                 assembly_rate_map = tc_2d.values[0].T
                             else:
                                 assembly_rate_map = np.zeros((n_bins_2d, n_bins_2d))
                         else:
                             assembly_rate_map = np.zeros((n_bins_2d, n_bins_2d))
+
                         assembly_rate_map[
                             ~results.get_allowed_mask_for_bin_size(
                                 assembly_rate_map.shape[0], assembly_rate_map.shape[1]
-                            ),
+                            )
                         ] = np.nan
-                    elif map_type == "rs_continuous":
-                        # --- MODE C: Direct Continuous Map of Reactivation Strength ---
-                        rs_target = best_rs_tsd.restrict(target_ep)
 
+                    elif map_type == "rs_continuous":
+                        rs_target = best_rs_tsd.restrict(target_ep)
                         if len(rs_target) > 0:
                             tc_2d = compute_tuning_curves(
                                 data=rs_target,
@@ -16015,13 +17924,9 @@ class Results_Loader(TuningCurvesPlotter):
                                 bins=n_bins_2d,
                                 range=[(0, 1), (0, 1)],
                             )
-
-                            # Apply 2D gaussian filter (sigma=1 for X and Y)
                             tc_2d.values = gaussian_filter_nan(
                                 tc_2d.values, sigma=(0, 1, 1)
                             )
-
-                            # Apply maze masking
                             assembly_rate_map = tc_2d.values[0].T
                         else:
                             assembly_rate_map = np.zeros((n_bins_2d, n_bins_2d))
@@ -16035,7 +17940,7 @@ class Results_Loader(TuningCurvesPlotter):
                         raise ValueError(
                             f"Unknown map_type '{map_type}'. Must be 'weights', 'rs_peaks', or 'rs_continuous'."
                         )
-                    # 3. Validation & Group Append
+
                     if assembly_rate_map is not None:
                         max_rate = np.nanmax(assembly_rate_map)
                         if max_rate > 0:
@@ -16060,15 +17965,16 @@ class Results_Loader(TuningCurvesPlotter):
                 except Exception as e:
                     print(f"Error computing 2D maps for {session_id}: {e}")
                     raise e
+
                 # =====================================================================
                 # REPRESENTATIVE EXAMPLE (TOP ROW + COLUMN 4)
                 # =====================================================================
                 if not example_plotted and (
                     example_mouse is None or example_mouse == mouse_name
                 ):
-                    ax_ex1 = fig.add_subplot(gs[0, :1])
+                    ax_ex1 = fig.add_subplot(gs[0, 0])
                     ax_ex2 = fig.add_subplot(gs[0, 1:3], sharey=ax_ex1)
-                    ax_ex3 = fig.add_subplot(gs[0, 3:], sharey=ax_ex1)
+                    ax_ex3 = fig.add_subplot(gs[0, 3], sharey=ax_ex1)
 
                     session_keys = ["pre_sleep", "cond", "post_sleep"]
                     session_axes = [ax_ex1, ax_ex2, ax_ex3]
@@ -16140,12 +18046,10 @@ class Results_Loader(TuningCurvesPlotter):
                                 sub_int = ep_sess.intersect(
                                     get_sub_intervals(sub_k, results)
                                 )
-                                bar_segments = []
-                                for st, en in zip(sub_int.start, sub_int.end):
-                                    bar_segments.append(
-                                        ((st - t0) / 60.0, (en - st) / 60.0)
-                                    )
-
+                                bar_segments = [
+                                    ((st - t0) / 60.0, (en - st) / 60.0)
+                                    for st, en in zip(sub_int.start, sub_int.end)
+                                ]
                                 if len(bar_segments) > 0:
                                     ax.broken_barh(
                                         bar_segments,
@@ -16157,9 +18061,6 @@ class Results_Loader(TuningCurvesPlotter):
                                         label=label_name,
                                     )
                             except Exception:
-                                print(
-                                    f"Warning: Could not plot {label_name} bars for {s_title} in {session_id}."
-                                )
                                 pass
 
                         ax.set_title(
@@ -16188,33 +18089,15 @@ class Results_Loader(TuningCurvesPlotter):
 
                     # =================================================================
                     # COLUMN 4: MECHANISTIC CELL-LEVEL COLUMN
+                    # (Partitioned cleanly across the rows in column 4)
                     # =================================================================
-                    ax_weights = fig.add_subplot(gs[1, 4])
-                    row_raster_wake_idx = 2 + d_idx * 2
-                    row_raster_sleep_idx = 2 + (d_idx * 2) + 1
-                    row_occ_idx = 2 + (d_idx * 2) + 2
-                    gs_raster_wake = gs[row_raster_wake_idx, 4].subgridspec(
-                        2, 1, height_ratios=[2, 1]
-                    )
-                    gs_raster_sleep = gs[row_raster_sleep_idx, 4].subgridspec(
-                        2, 1, height_ratios=[2, 1]
-                    )
-                    ax_raster_wake = fig.add_subplot(gs_raster_wake[0, 0])
-                    ax_rs_wake = fig.add_subplot(
-                        gs_raster_wake[1, 0], sharex=ax_raster_wake
-                    )
-                    ax_raster_sleep = fig.add_subplot(gs_raster_sleep[0, 0])
-                    ax_rs_sleep = fig.add_subplot(
-                        gs_raster_sleep[1, 0], sharex=ax_raster_sleep
-                    )
-
-                    ax_tuning = fig.add_subplot(gs[row_occ_idx, 4])
-
                     sort_order = np.argsort(best_w)[::-1]
                     sorted_weights = best_w[sort_order]
                     n_c = len(sorted_weights)
 
-                    # 1. PC Weights Barplot
+                    # Subdivide available rows in col 4:
+                    # Row 0: Weights Barplot
+                    ax_weights = fig.add_subplot(gs[0, 4])
                     bar_cols = ["red" if w > th_w else "black" for w in sorted_weights]
                     ax_weights.barh(
                         range(n_c), sorted_weights, color=bar_cols, height=0.8
@@ -16231,6 +18114,38 @@ class Results_Loader(TuningCurvesPlotter):
                     )
                     ax_weights.invert_yaxis()
                     ax_weights.legend(loc="lower right", fontsize=8)
+
+                    # Row 1: Wake Raster + RS
+                    if n_rows > 1:
+                        gs_raster_wake = gs[1, 4].subgridspec(
+                            2, 1, height_ratios=[2, 1]
+                        )
+                        ax_raster_wake = fig.add_subplot(gs_raster_wake[0, 0])
+                        ax_rs_wake = fig.add_subplot(
+                            gs_raster_wake[1, 0], sharex=ax_raster_wake
+                        )
+                    else:
+                        ax_raster_wake, ax_rs_wake = None, None
+
+                    # Row 2: Sleep Raster + RS
+                    if n_rows > 2:
+                        gs_raster_sleep = gs[2, 4].subgridspec(
+                            2, 1, height_ratios=[2, 1]
+                        )
+                        ax_raster_sleep = fig.add_subplot(gs_raster_sleep[0, 0])
+                        ax_rs_sleep = fig.add_subplot(
+                            gs_raster_sleep[1, 0], sharex=ax_raster_sleep
+                        )
+                    else:
+                        ax_raster_sleep, ax_rs_sleep = None, None
+
+                    # Remaining row or last row: 1D Spatial Tuning Heatmap
+                    last_col4_row = min(3, n_rows - 1)
+                    ax_tuning = (
+                        fig.add_subplot(gs[last_col4_row, 4])
+                        if last_col4_row > 0
+                        else None
+                    )
 
                     def plot_peak_raster(ax, t_ev, q_tsd, title):
                         event_window = IntervalSet(
@@ -16249,16 +18164,15 @@ class Results_Loader(TuningCurvesPlotter):
                                     color="crimson"
                                     if sorted_weights[c_i] > th_w
                                     else "black",
-                                    lw=3.2,
+                                    lw=2.5,
                                 )
                         ax.set_ylim(-0.5, n_c - 0.5)
                         ax.invert_yaxis()
                         ax.set_xlabel("Time from Replay Peak (s)")
                         ax.set_ylabel("Cells (Sorted)")
                         ax.set_title(title, fontweight="bold")
-                        ax.legend(loc="upper right", fontsize=8)
 
-                    def plot_peak_rs(ax, t_ev, rs_tsd, title):
+                    def plot_peak_rs(ax, t_ev, rs_tsd, title=None):
                         event_window = IntervalSet(
                             start=[float(t_ev) - 1.0], end=[float(t_ev) + 1.0]
                         )
@@ -16266,167 +18180,167 @@ class Results_Loader(TuningCurvesPlotter):
                         t_local_s = rs_snippet.times() - t_ev
                         ax.plot(t_local_s, rs_snippet.values, color="black", lw=1.2)
                         ax.set_xlabel("Time from Replay Peak (s)")
-                        ax.set_ylabel("Reactivation Strength")
-                        if title is not None:
+                        ax.set_ylabel("RS")
+                        if title:
                             ax.set_title(title, fontweight="bold")
-                        ax.legend(loc="upper right", fontsize=8)
 
-                    # 2. Wake (Cond) CRCA Raster Example
-                    ep_cond = epochs.get("cond")
-                    if ep_cond is not None:
-                        rs_cond = best_rs_tsd.restrict(ep_cond)
-                        above_th_cond = rs_cond.threshold(benchenane_th)
-                        if len(above_th_cond) > 0:
-                            t_event_wake = above_th_cond.times()[
-                                np.argmax(above_th_cond.values)
-                            ]
-                            plot_peak_raster(
-                                ax_raster_wake,
-                                t_event_wake,
-                                q_tsd=TsGroup(
+                    # Wake CRCA Raster
+                    if ax_raster_wake is not None:
+                        ep_cond = epochs.get("cond")
+                        if ep_cond is not None:
+                            rs_cond = best_rs_tsd.restrict(ep_cond)
+                            above_th_cond = rs_cond.threshold(benchenane_th)
+                            if len(above_th_cond) > 0:
+                                t_event_wake = above_th_cond.times()[
+                                    np.argmax(above_th_cond.values)
+                                ]
+                                q_core = TsGroup(
                                     {
                                         num: results.DataHelper.get_spike_data()[id]
                                         for num, id in enumerate(data["cell_ids"])
                                     }
-                                ).count(0.01),
-                                title=f"Max Wake RS Event\n({mouse_name} Cond)",
-                            )
-                            plot_peak_rs(ax_rs_wake, t_event_wake, rs_cond, None)
-
-                            ax_raster_wake.tick_params(axis="x", labelbottom=False)
-                            ax_raster_wake.set_xlabel("")
-                        else:
-                            ax_raster_wake.text(
-                                0.5,
-                                0.5,
-                                "No Cond Event Found",
-                                ha="center",
-                                va="center",
-                            )
-
-                    # 3. Sleep (Post-Sleep) CRCA Raster Example
-                    try:
-                        ep_sleep_tgt = epochs.get("post_sleep")
-                        if ep_sleep_tgt is not None:
-                            rs_sleep = best_rs_tsd.restrict(ep_sleep_tgt)
-                            above_th_sleep = rs_sleep.threshold(benchenane_th)
-                            if len(above_th_sleep) > 0:
-                                t_event_sleep = above_th_sleep.times()[
-                                    np.argmax(above_th_sleep.values)
-                                ]
+                                ).count(0.01)
                                 plot_peak_raster(
-                                    ax_raster_sleep,
-                                    t_event_sleep,
-                                    q_tsd=TsGroup(
+                                    ax_raster_wake,
+                                    t_event_wake,
+                                    q_tsd=q_core,
+                                    title=f"Max Wake RS Event\n({mouse_name} Cond)",
+                                )
+                                plot_peak_rs(ax_rs_wake, t_event_wake, rs_cond)
+                                ax_raster_wake.tick_params(axis="x", labelbottom=False)
+                                ax_raster_wake.set_xlabel("")
+                            else:
+                                ax_raster_wake.text(
+                                    0.5,
+                                    0.5,
+                                    "No Cond Event Found",
+                                    ha="center",
+                                    va="center",
+                                )
+
+                    # Sleep CRCA Raster
+                    if ax_raster_sleep is not None:
+                        try:
+                            ep_sleep_tgt = epochs.get("post_sleep")
+                            if ep_sleep_tgt is not None:
+                                rs_sleep = best_rs_tsd.restrict(ep_sleep_tgt)
+                                above_th_sleep = rs_sleep.threshold(benchenane_th)
+                                if len(above_th_sleep) > 0:
+                                    t_event_sleep = above_th_sleep.times()[
+                                        np.argmax(above_th_sleep.values)
+                                    ]
+                                    q_core = TsGroup(
                                         {
                                             num: results.DataHelper.get_spike_data()[id]
                                             for num, id in enumerate(data["cell_ids"])
                                         }
-                                    ).count(0.01),
-                                    title=f"Max Sleep RS Event\n({mouse_name} PostSleep)",
-                                )
+                                    ).count(0.01)
+                                    plot_peak_raster(
+                                        ax_raster_sleep,
+                                        t_event_sleep,
+                                        q_tsd=q_core,
+                                        title=f"Max Sleep RS Event\n({mouse_name} PostSleep)",
+                                    )
+                                    plot_peak_rs(ax_rs_sleep, t_event_sleep, rs_sleep)
+                                    ax_raster_sleep.tick_params(
+                                        axis="x", labelbottom=False
+                                    )
+                                    ax_raster_sleep.set_xlabel("")
+                                else:
+                                    ax_raster_sleep.text(
+                                        0.5,
+                                        0.5,
+                                        "No Sleep Event Found",
+                                        ha="center",
+                                        va="center",
+                                    )
+                        except Exception as e:
+                            ax_raster_sleep.text(
+                                0.5,
+                                0.5,
+                                f"Raster Error: {str(e)[:25]}",
+                                ha="center",
+                                va="center",
+                            )
 
-                                plot_peak_rs(ax_rs_sleep, t_event_sleep, rs_sleep, None)
-                                ax_raster_sleep.tick_params(axis="x", labelbottom=False)
-                                # also remove x label
-                                ax_raster_sleep.set_xlabel("")
-                            else:
-                                ax_raster_sleep.text(
-                                    0.5,
-                                    0.5,
-                                    "No Sleep Event Found",
-                                    ha="center",
-                                    va="center",
-                                )
-                    except Exception as e:
-                        print(f"Error plotting sleep raster for {session_id}: {e}")
-                        ax_raster_sleep.text(
-                            0.5,
-                            0.5,
-                            f"Raster Error: {str(e)[:25]}",
-                            ha="center",
-                            va="center",
-                        )
+                    # 1D Spatial Rate Maps Heatmap
+                    if ax_tuning is not None:
+                        lin_pos = data.get("positions", {}).get("linear", None)
+                        pos_time = data.get("positions", {}).get("time", None)
 
-                    # 4. 1D Spatial Rate Maps Heatmap
-                    lin_pos = data.get("positions", {}).get("linear", None)
-                    pos_time = data.get("positions", {}).get("time", None)
+                        if lin_pos is not None and pos_time is not None:
+                            lin_pos = lin_pos.flatten()
+                            pos_time = pos_time.flatten()
+                            lin_tsd = Tsd(t=pos_time, d=lin_pos)
 
-                    if lin_pos is not None and pos_time is not None:
-                        lin_pos = lin_pos.flatten()
-                        pos_time = pos_time.flatten()
-                        lin_tsd = Tsd(t=pos_time, d=lin_pos)
+                            ts_dict_all = {}
+                            q_tsd = TsGroup(
+                                {
+                                    id: results.DataHelper.get_spike_data()[id]
+                                    for id in data["cell_ids"]
+                                }
+                            ).count(0.01)
+                            for i, c_i in enumerate(sort_order):
+                                spks_idx = q_tsd.values[:, c_i] > 0
+                                ts_dict_all[i] = Ts(t=q_tsd.index[spks_idx])
 
-                        ts_dict_all = {}
-                        q_tsd = TsGroup(
-                            {
-                                num: results.DataHelper.get_spike_data()[id]
-                                for num, id in enumerate(data["cell_ids"])
-                            }
-                        ).count(
-                            0.01
-                        )  # mimicks compute_assembly_reactivation filtering pipeline, but allows for finer temporal resolution.
-                        for i, c_i in enumerate(sort_order):
-                            spks_idx = q_tsd.values[:, c_i] > 0
-                            ts_dict_all[i] = Ts(t=q_tsd.index[spks_idx])
+                            tsgroup_all = TsGroup(ts_dict_all)
+                            tc_1d = compute_tuning_curves(
+                                data=tsgroup_all,
+                                features=lin_tsd,
+                                epochs=target_ep,
+                                bins=50,
+                                range=(0, 1),
+                            )
+                            tc_1d.values = gaussian_filter_nan(
+                                tc_1d.values, sigma=(0, 2)
+                            )
+                            tc_1d.values = results.normalize_tuning_curves(
+                                tc_1d.values, method="minmax", return_cmap=False
+                            )
+                            rate_maps = tc_1d.values
 
-                        tsgroup_all = TsGroup(ts_dict_all)
-
-                        tc_1d = compute_tuning_curves(
-                            data=tsgroup_all,
-                            features=lin_tsd,
-                            epochs=target_ep,
-                            bins=50,
-                            range=(0, 1),
-                        )
-
-                        tc_1d.values = gaussian_filter_nan(tc_1d.values, sigma=(0, 2))
-
-                        tc_1d.values = results.normalize_tuning_curves(
-                            tc_1d.values, method="minmax", return_cmap=False
-                        )
-
-                        rate_maps = tc_1d.values[sort_order]
-
-                        im_pf = ax_tuning.imshow(
-                            rate_maps,
-                            aspect="auto",
-                            cmap="viridis",
-                            extent=[0, 1, n_c - 0.5, -0.5],
-                        )
-                        fig.colorbar(
-                            im_pf,
-                            ax=ax_tuning,
-                            label="Norm Firing Rate",
-                            fraction=0.046,
-                        )
-                        ax_tuning.axvline(
-                            0.2,
-                            color="red",
-                            linestyle="--",
-                            label="Shock/Stim Zone",
-                        )
-                        ax_tuning.axhline(
-                            np.sum(best_w > th_w) - 0.5,
-                            color="white",
-                            linestyle="--",
-                            label="Core Member Boundary",
-                        )
-                        ax_tuning.set_xlabel("Linearized Position (0=Shock, 1=Safe)")
-                        ax_tuning.set_ylabel("Cells (Sorted by Weight)")
-                        ax_tuning.set_title(
-                            f"Example 1D Place Fields ({example_mouse})\n(Top rows = {np.sum(best_w > th_w)} Core Members)",
-                            fontweight="bold",
-                        )
-                        ax_tuning.legend(loc="lower center", fontsize=8)
-                    else:
-                        ax_tuning.text(
-                            0.5,
-                            0.5,
-                            "No Linear Position Data",
-                            ha="center",
-                            va="center",
-                        )
+                            im_pf = ax_tuning.imshow(
+                                rate_maps,
+                                aspect="auto",
+                                cmap="viridis",
+                                extent=[0, 1, n_c - 0.5, -0.5],
+                            )
+                            fig.colorbar(
+                                im_pf,
+                                ax=ax_tuning,
+                                label="Norm Firing Rate",
+                                fraction=0.046,
+                            )
+                            ax_tuning.axvline(
+                                0.2,
+                                color="red",
+                                linestyle="--",
+                                label="Shock/Stim Zone",
+                            )
+                            ax_tuning.axhline(
+                                np.sum(best_w > th_w) - 0.5,
+                                color="white",
+                                linestyle="--",
+                                label="Core Boundary",
+                            )
+                            ax_tuning.set_xlabel(
+                                "Linearized Position (0=Shock, 1=Safe)"
+                            )
+                            ax_tuning.set_ylabel("Cells (Sorted by Weight)")
+                            ax_tuning.set_title(
+                                f"Example 1D Fields ({example_mouse})\n(Top {np.sum(best_w > th_w)} = Core Members)",
+                                fontweight="bold",
+                            )
+                            ax_tuning.legend(loc="lower center", fontsize=8)
+                        else:
+                            ax_tuning.text(
+                                0.5,
+                                0.5,
+                                "No Linear Position Data",
+                                ha="center",
+                                va="center",
+                            )
 
                     example_plotted = True
 
@@ -16500,13 +18414,12 @@ class Results_Loader(TuningCurvesPlotter):
                 ax.set_xlabel(x_label)
                 ax.set_ylabel(y_label)
 
-            # Row 1: Latency
-            ax_lat = [
-                fig.add_subplot(
-                    gs[row_lat, i], sharey=gs[row_lat, 0] if i != 0 else None
-                )
-                for i in range(3)
-            ]
+            # Row 1: Latency (Properly passing existing axes for sharey)
+            ax_lat_0 = fig.add_subplot(gs[row_lat, 0])
+            ax_lat_1 = fig.add_subplot(gs[row_lat, 1], sharey=ax_lat_0)
+            ax_lat_2 = fig.add_subplot(gs[row_lat, 2], sharey=ax_lat_0)
+            ax_lat = [ax_lat_0, ax_lat_1, ax_lat_2]
+
             plot_panel(
                 ax_lat[0],
                 "Score_Awake",
@@ -16528,13 +18441,19 @@ class Results_Loader(TuningCurvesPlotter):
                 "Distance_to_Fit",
                 "Delta_Latency",
                 rf"[{dict_name}] Surplus vs Latency",
-                f"Distance to Fit (more=sleep {rs_metric}RS was stronger than expected)",
+                f"Distance to Fit (more=sleep {rs_metric}RS was stronger)",
                 "",
             )
             ax_lat[2].axvline(0, color="k", linestyle="--", alpha=0.3)
+            ax_lat[1].tick_params(left=False, labelleft=False)
+            ax_lat[2].tick_params(left=False, labelleft=False)
 
-            # Row 2: Occupancy
-            ax_occ = [fig.add_subplot(gs[row_occ, i]) for i in range(3)]
+            # Row 2: Occupancy (Properly passing existing axes for sharey)
+            ax_occ_0 = fig.add_subplot(gs[row_occ, 0])
+            ax_occ_1 = fig.add_subplot(gs[row_occ, 1], sharey=ax_occ_0)
+            ax_occ_2 = fig.add_subplot(gs[row_occ, 2], sharey=ax_occ_0)
+            ax_occ = [ax_occ_0, ax_occ_1, ax_occ_2]
+
             plot_panel(
                 ax_occ[0],
                 "Score_Awake",
@@ -16556,19 +18475,18 @@ class Results_Loader(TuningCurvesPlotter):
                 "Distance_to_Fit",
                 "Delta_Occupancy",
                 rf"[{dict_name}] Surplus vs Occupancy",
-                f"Distance to Fit (more=sleep {rs_metric}RS was stronger than expected)",
+                f"Distance to Fit (more=sleep {rs_metric}RS was stronger)",
                 "",
             )
             ax_occ[2].axvline(0, color="k", linestyle="--", alpha=0.3)
+            ax_occ[1].tick_params(left=False, labelleft=False)
+            ax_occ[2].tick_params(left=False, labelleft=False)
 
             # Column 3: Group-Specific 2D Spatial Assembly Maps
             ax_pag_map = fig.add_subplot(gs[row_lat, 3])
             if len(spatial_maps_by_group["PAG"]["maps"]) > 0:
                 pag_maps = np.stack(spatial_maps_by_group["PAG"]["maps"], axis=0)
-
                 valid_bins = np.all(~np.isnan(pag_maps), axis=0)
-
-                # Mean only over the intersection of valid bins
                 avg_pag = np.full(pag_maps.shape[1:], np.nan)
                 avg_pag[valid_bins] = np.mean(pag_maps[:, valid_bins], axis=0)
                 im_pag = ax_pag_map.imshow(
@@ -16623,10 +18541,8 @@ class Results_Loader(TuningCurvesPlotter):
             full_spatial_maps_by_group.append(spatial_maps_by_group)
 
         fig.suptitle(
-            f"""
-                Subnetworks activation and link with behavior. Metric={rs_metric.capitalize()}.
-                2D Place Fields are computed with {map_type} on {map_epoch} epochs.
-            """
+            f"Subnetworks activation and link with behavior. Metric={rs_metric.capitalize()}.\n"
+            f"2D Place Fields are computed with {map_type} on {map_epoch} epochs."
         )
         sns.despine()
         if save_dir is not None:
@@ -16684,23 +18600,37 @@ class Results_Loader(TuningCurvesPlotter):
                     if save_dir is not None:
                         os.makedirs(save_dir, exist_ok=True)
                         file_name = f"assembly_activation_map_{'_'.join(dict_names).replace(' ', '')}_{dict_name}_{group_key}_{rs_metric}_{awake_phase}_{sleep_phase}_{map_type}_{map_epoch}.png"
-                        fig.savefig(os.path.join(save_dir, file_name))
+                        fig_indiv.savefig(os.path.join(save_dir, file_name))
                     plt.show()
 
     def _extract_pooled_ripple_data(
-        self, suffixes=None, nameExps=None, winMS_list=None, renorm=True
+        self,
+        suffixes=None,
+        nameExps=None,
+        winMS_list=None,
+        renorm=False,
+        redo=False,
+        df=None,
     ):
         """
         Internal helper to aggregate ripple timestamps, predictions, and indices across the entire cohort.
         Returns both integer index arrays (for scatters) and boolean indicator arrays (for density plots).
         """
+        from warnings import warn
+
         import numpy as np
 
-        df = self.results_df.copy().reset_index()
+        print("Extracting pooled ripple data across the cohort...")
+        print(f"{renorm=}")
+
+        df = (
+            self.results_df.copy().reset_index(drop=False)
+            if df is None
+            else df.copy().reset_index(drop=False)
+        )
 
         if suffixes is not None:
             suffix_tags = [s.strip("_") for s in suffixes]
-            df = df[df["phase"].isin(suffix_tags)]
         else:
             suffix_tags = df["phase"].unique().tolist()
 
@@ -16720,28 +18650,17 @@ class Results_Loader(TuningCurvesPlotter):
         pooled_times = {suff: [] for suff in formatted_suffixes}
         pooled_time_dist = {suff: [] for suff in formatted_suffixes}
         pooled_ripple_idx = {suff: [] for suff in formatted_suffixes}
-        pooled_ripple_indicators = {
-            suff: [] for suff in formatted_suffixes
-        }  # NEW: Boolean masks
+        pooled_ripple_indicators = {suff: [] for suff in formatted_suffixes}
 
         grouped = df.groupby(["phase", "winMS"])
+        print(f"Suffixes to process: {suffix_tags}")
 
         for phase in suffix_tags:
             suff = f"_{phase}"
+            is_sleep = "sleep" in suff.lower()
 
             for ws in winMS_list:
-                try:
-                    df_win = grouped.get_group((phase, ws))
-                except KeyError:
-                    pooled_linpred[suff].append(np.array([]))
-                    pooled_maxp[suff].append(np.array([]))
-                    pooled_entropy[suff].append(np.array([]))
-                    pooled_times[suff].append(np.array([]))
-                    pooled_time_dist[suff].append(np.array([]))
-                    pooled_ripple_idx[suff].append(np.array([], dtype=int))
-                    pooled_ripple_indicators[suff].append(np.array([], dtype=bool))
-                    continue
-
+                # Initialize per-window accumulation buffers cleanly for EVERY iteration
                 (
                     win_linpred,
                     win_maxp,
@@ -16751,22 +18670,132 @@ class Results_Loader(TuningCurvesPlotter):
                     win_ripple_idx,
                 ) = ([], [], [], [], [], [])
 
+                # 1. Resolve relevant rows for this (phase, ws) pair
+                if (phase, ws) in grouped.groups:
+                    df_win = grouped.get_group((phase, ws))
+                elif is_sleep:
+                    # If sleep is not an independent 'phase' row in results_df,
+                    # collect unique mouse entries to query their mouse_res objects
+                    df_win = (
+                        df[df["winMS"] == ws]
+                        .drop_duplicates(subset=["mouse_name"])
+                        .copy()
+                    )
+                    if df_win.empty:
+                        df_win = df.drop_duplicates(subset=["mouse_name"]).copy()
+
+                else:
+                    df_win = None
+
+                if df_win is None or df_win.empty:
+                    for d in [
+                        pooled_linpred,
+                        pooled_maxp,
+                        pooled_entropy,
+                        pooled_times,
+                        pooled_time_dist,
+                    ]:
+                        d[suff].append(np.array([]))
+                    pooled_ripple_idx[suff].append(np.array([], dtype=int))
+                    pooled_ripple_indicators[suff].append(np.array([], dtype=bool))
+                    continue
+
                 current_offset = 0
 
                 for _, row in df_win.iterrows():
-                    mouse_res = row["results"]
+                    mouse_res = row.get("results")
+                    if mouse_res is None:
+                        continue
 
-                    if not getattr(mouse_res, "ripples", None):
-                        try:
-                            mouse_res.load_ripples()
-                        except Exception as e:
-                            print(f"Skipping ripples for {row['mouse_name']}: {e}")
-                            continue
-
+                    # Determine time window index
                     try:
                         idWindow = mouse_res.timeWindows.index(ws)
-                        res_phase = mouse_res.resultsNN_phase[suff]
+                    except (AttributeError, ValueError, IndexError):
+                        continue
 
+                    # 2. Extract Phase Results
+                    if is_sleep:
+                        sleep_figs = getattr(mouse_res, "sleepFigures", None)
+                        if sleep_figs is None:
+                            continue
+
+                        if (
+                            not hasattr(sleep_figs, "resultsNN_phase")
+                            or not sleep_figs.resultsNN_phase
+                        ):
+                            try:
+                                sleep_figs.load_data(redo=redo)
+                            except Exception as e:
+                                warn(
+                                    f"Could not load sleep data for {row.get('mouse_name')}: {e}"
+                                )
+                                continue
+
+                        # Check for phase key variants (e.g., 'PreSleep' vs '_PreSleep')
+                        phase_dict = getattr(sleep_figs, "resultsNN_phase", {})
+                        res_phase = phase_dict.get(phase) or phase_dict.get(suff)
+
+                        if res_phase is None:
+                            continue
+
+                        # Extract sleep ripples
+                        sleep_figs.load_data(redo=redo)
+                        sleep_ripples = getattr(sleep_figs, "ripples", None)
+
+                        if not sleep_ripples:
+                            continue
+
+                        # Resolve ripple key variants
+                        id_close_dict = sleep_ripples.get(
+                            "idCloseRipplesInWake"
+                        ) or sleep_ripples.get("idCloseRipples", {})
+                        time_dist_dict = sleep_ripples.get("timeDistToRipples", {})
+
+                        rip_idx_seq = id_close_dict.get(phase) or id_close_dict.get(
+                            suff
+                        )
+                        time_dist_seq = time_dist_dict.get(phase) or time_dist_dict.get(
+                            suff
+                        )
+
+                        if rip_idx_seq is None or time_dist_seq is None:
+                            continue
+
+                        try:
+                            rip_idx = rip_idx_seq[idWindow]
+                            time_dist = time_dist_seq[idWindow]
+                        except (IndexError, TypeError):
+                            continue
+
+                    else:
+                        # Standard wake loading
+                        if not getattr(mouse_res, "ripples", None) or redo:
+                            try:
+                                mouse_res.load_ripples(redo=redo)
+                            except Exception as e:
+                                print(
+                                    f"Skipping ripples for {row.get('mouse_name')}: {e}"
+                                )
+                                continue
+
+                        phase_dict = getattr(mouse_res, "resultsNN_phase", {})
+                        res_phase = phase_dict.get(suff) or phase_dict.get(phase)
+
+                        if res_phase is None:
+                            continue
+
+                        try:
+                            rip_idx = mouse_res.ripples["idCloseRipplesInWake"][suff][
+                                idWindow
+                            ]
+                            time_dist = mouse_res.ripples["timeDistToRipples"][suff][
+                                idWindow
+                            ]
+                        except (KeyError, IndexError, TypeError):
+                            continue
+
+                    # 3. Extract Metric Arrays
+                    try:
                         l_pred = res_phase["linearPred"][idWindow]
                         maxp = res_phase.get("maxp", res_phase.get("predLoss"))[
                             idWindow
@@ -16775,20 +18804,7 @@ class Results_Loader(TuningCurvesPlotter):
                             idWindow
                         ]
                         times = res_phase["times"][idWindow]
-
-                        rip_idx = mouse_res.ripples["idCloseRipplesInWake"][suff][
-                            idWindow
-                        ]
-                        time_dist = mouse_res.ripples["timeDistToRipples"][suff][
-                            idWindow
-                        ]
-                    except (
-                        KeyError,
-                        IndexError,
-                        ValueError,
-                        TypeError,
-                        AttributeError,
-                    ):
+                    except (KeyError, IndexError, TypeError):
                         continue
 
                     if maxp is None or len(maxp) == 0:
@@ -16819,6 +18835,7 @@ class Results_Loader(TuningCurvesPlotter):
                     win_ripple_idx.append(rip_idx + current_offset)
                     current_offset += len(maxp)
 
+                # 4. Pool arrays across all mice for this window
                 if win_maxp:
                     pooled_linpred[suff].append(np.concatenate(win_linpred))
                     pooled_maxp[suff].append(np.concatenate(win_maxp))
@@ -16826,23 +18843,22 @@ class Results_Loader(TuningCurvesPlotter):
                     pooled_times[suff].append(np.concatenate(win_times))
                     pooled_time_dist[suff].append(np.concatenate(win_time_dist))
 
-                    # Compute cohort-level ripple array indices
                     concatenated_idx = np.concatenate(win_ripple_idx)
                     pooled_ripple_idx[suff].append(concatenated_idx)
 
-                    # Create boolean indicator array for density plots
                     isRipple = np.zeros(current_offset, dtype=bool)
-                    valid_idx = concatenated_idx[
-                        concatenated_idx < current_offset
-                    ]  # Safe-guard
+                    valid_idx = concatenated_idx[concatenated_idx < current_offset]
                     isRipple[valid_idx] = True
                     pooled_ripple_indicators[suff].append(isRipple)
                 else:
-                    pooled_linpred[suff].append(np.array([]))
-                    pooled_maxp[suff].append(np.array([]))
-                    pooled_entropy[suff].append(np.array([]))
-                    pooled_times[suff].append(np.array([]))
-                    pooled_time_dist[suff].append(np.array([]))
+                    for d in [
+                        pooled_linpred,
+                        pooled_maxp,
+                        pooled_entropy,
+                        pooled_times,
+                        pooled_time_dist,
+                    ]:
+                        d[suff].append(np.array([]))
                     pooled_ripple_idx[suff].append(np.array([], dtype=int))
                     pooled_ripple_indicators[suff].append(np.array([], dtype=bool))
 
@@ -16904,6 +18920,7 @@ class Results_Loader(TuningCurvesPlotter):
                 time_windows=time_windows,
                 epoch_labels=formatted_suffixes,
                 folder_figures=folder if save else None,
+                metric=metric,
             )
 
     def plot_cohort_ripples_scatter_position_lossPred(
@@ -16989,8 +19006,11 @@ class Results_Loader(TuningCurvesPlotter):
         nameExps=None,
         winMS_list=None,
         window=0.4,
+        renorm: bool = True,
+        redo: bool = False,
         save=True,
         folder=None,
+        df: Optional[pd.DataFrame] = None,
     ):
         from neuroencoders.resultAnalysis import ripple_analysis_utils
 
@@ -17007,7 +19027,12 @@ class Results_Loader(TuningCurvesPlotter):
             formatted_suffixes,
             time_windows,
         ) = self._extract_pooled_ripple_data(
-            suffixes=suffixes, nameExps=nameExps, winMS_list=winMS_list
+            suffixes=suffixes,
+            nameExps=nameExps,
+            winMS_list=winMS_list,
+            renorm=renorm,
+            redo=redo,
+            df=df,
         )
 
         predloss_data = pooled_maxp if metric == "maxp" else pooled_entropy
@@ -17021,6 +19046,956 @@ class Results_Loader(TuningCurvesPlotter):
             window=window,
             filename_prefix="cohort_lossWakeRipples",
         )
+
+    def plot_cohort_ripples_boxplot(
+        self,
+        metric="maxp",
+        suffixes=None,
+        nameExps=None,
+        winMS_list=None,
+        ripple_threshold=0.4,
+        renorm: bool = True,
+        save=True,
+        folder=None,
+        df=None,
+    ):
+        from neuroencoders.resultAnalysis import ripple_analysis_utils
+
+        folder = folder or getattr(self, "folderFigures", None)
+
+        (
+            _,
+            pooled_maxp,
+            pooled_entropy,
+            _,
+            pooled_time_dist,
+            _,
+            _,
+            formatted_suffixes,
+            time_windows,
+        ) = self._extract_pooled_ripple_data(
+            suffixes=suffixes,
+            nameExps=nameExps,
+            winMS_list=winMS_list,
+            renorm=renorm,
+            df=df,
+        )
+
+        predloss_data = pooled_maxp if metric == "maxp" else pooled_entropy
+
+        ripple_analysis_utils.plot_ripple_vs_baseline_boxplot(
+            time_distance_dict=pooled_time_dist,
+            predloss_dict=predloss_data,
+            time_windows=time_windows,
+            epoch_labels=formatted_suffixes,
+            folder_figures=folder if save else None,
+            ripple_threshold=ripple_threshold,
+            filename_prefix="boxplot_lossWakeRipples",
+        )
+
+    def plot_cohort_ripples_final_figure_peth(
+        self,
+        metric="entropy",  # or 'maxp', 'predLoss'
+        suffixes=None,
+        nameExps=None,
+        window=1.0,  # Can now be float (e.g., 1.0) or tuple (e.g., (-0.5, 2.0))
+        renorm=False,
+        redo=False,
+        save=True,
+        folder=None,
+        df=None,
+    ):
+        from neuroencoders.resultAnalysis import ripple_analysis_utils
+        from neuroencoders.utils.global_classes import compute_gap_protected_peth
+
+        print("Computing pooled PETH across the cohort natively...")
+        folder = folder or getattr(self, "folderFigures", None)
+
+        # 1. Start with the rich multi-indexed DataFrame
+        df = self.results_df.copy() if df is None else df.copy()
+
+        if nameExps is not None:
+            df = df[df.index.get_level_values("nameExp").isin(nameExps)]
+
+        if df.empty:
+            print("No data found matching the nameExps criteria.")
+            return
+
+        # Extract unique mouse objects safely to use for sleep phases
+        unique_mice = []
+        seen = set()
+        for m in df["results"].dropna().values:
+            if id(m) not in seen:
+                seen.add(id(m))
+                unique_mice.append(m)
+
+        # 2. Determine suffixes
+        if suffixes is not None:
+            suffix_tags = [s.strip("_") for s in suffixes]
+        else:
+            suffix_tags = df.index.get_level_values("phase").unique().tolist()
+
+        formatted_suffixes = [f"_{p}" for p in suffix_tags]
+
+        # 3. Extract dynamic time windows
+        time_windows = sorted(df.index.get_level_values("winMS").unique().tolist())
+        pooled_peth_dict = {
+            suff: [[] for _ in time_windows] for suff in formatted_suffixes
+        }
+        pooled_lfp_dict = {
+            suff: [[] for _ in time_windows] for suff in formatted_suffixes
+        }
+
+        if isinstance(window, (tuple, list)):
+            win_min, win_max = window
+        else:
+            win_min, win_max = -window, window
+
+        # 4. Iterate over phases and windows
+        for phase, suff in zip(suffix_tags, formatted_suffixes):
+            is_sleep = "sleep" in suff.lower()
+
+            for win_idx, winMS in enumerate(time_windows):
+                # --- Decide data source based on Wake vs Sleep ---
+                if is_sleep:
+                    targets = [
+                        (m, None, getattr(m, "mouse_name", "Unknown"))
+                        for m in unique_mice
+                    ]
+                else:
+                    try:
+                        group = df.xs((phase, winMS), level=["phase", "winMS"])
+                        targets = [
+                            (row.get("results"), row, idx)
+                            for idx, row in group.iterrows()
+                        ]
+                    except KeyError:
+                        continue
+
+                # --- Process targets ---
+                for mouse_res, row, idx in targets:
+                    if mouse_res is None:
+                        continue
+
+                    target_obj = (
+                        getattr(mouse_res, "sleepFigures", None)
+                        if is_sleep
+                        else mouse_res
+                    )
+                    if target_obj is None:
+                        continue
+
+                    # Lazy-load sleep data
+                    if is_sleep and not getattr(target_obj, "resultsNN_phase", None):
+                        try:
+                            target_obj.load_data(redo=redo)
+                        except Exception as e:
+                            warn(f"Could not load sleep data for {idx}: {e}")
+                            continue
+
+                    # Load Ripples
+                    target_ripples = getattr(target_obj, "ripples", None)
+                    if (
+                        target_ripples is None and hasattr(target_obj, "load_ripples")
+                    ) or redo:
+                        try:
+                            target_obj.load_ripples(redo=redo)
+                            target_ripples = getattr(target_obj, "ripples", None)
+                        except Exception as e:
+                            warn(f"Skipping ripples for {idx}: {e}")
+                            continue
+
+                    if not target_ripples or "times" not in target_ripples:
+                        continue
+
+                    rip_times = target_ripples["times"]
+                    rip_ts = Ts(t=rip_times)
+
+                    try:
+                        lfp = mouse_res.DataHelper.get_lfp_data(
+                            channel_type="ripple",
+                            network_path=getattr(mouse_res, "network_path", None),
+                        )
+                    except Exception as e:
+                        warn(f"Could not load LFP for {idx}: {e}")
+                        lfp = None
+
+                    # Extract Time and Metric
+                    try:
+                        if is_sleep or row is None:
+                            phase_dict = target_obj.resultsNN_phase.get(
+                                suff
+                            ) or target_obj.resultsNN_phase.get(phase, {})
+                            sess_times = np.array(
+                                phase_dict["times"][win_idx]
+                            ).flatten()
+                            pred_loss = np.array(
+                                phase_dict.get(metric, phase_dict.get("predLoss"))[
+                                    win_idx
+                                ]
+                            ).flatten()
+                        else:
+                            sess_times = np.array(row["timeNN"]).flatten()
+                            pred_loss = np.array(row[metric]).flatten()
+                    except (KeyError, IndexError, TypeError, AttributeError):
+                        continue
+
+                    sess_times = sess_times.astype(np.float64)
+                    pred_loss = pred_loss.astype(np.float64)
+
+                    if (
+                        len(sess_times) == 0
+                        or len(pred_loss) == 0
+                        or np.isnan(pred_loss).all()
+                    ):
+                        continue
+
+                    # Apply Z-score Renorm
+                    if renorm:
+                        try:
+                            loss_mean = np.nanmean(pred_loss)
+                            loss_std = np.nanstd(pred_loss)
+                            if loss_std > 0:
+                                pred_loss = (pred_loss - loss_mean) / loss_std
+                        except Exception as e:
+                            warn(f"Renormalization failed for {idx}: {e}")
+                            continue
+
+                    phase_clean = phase.strip("_").lower()
+                    valid_epochs = getattr(mouse_res, phase_clean, None)
+                    if valid_epochs is None:
+                        valid_epochs = IntervalSet(
+                            start=[sess_times[0]],
+                            end=[sess_times[-1]],
+                        )
+
+                    try:
+                        # Fetch stim epochs with a 500ms buffer on both sides
+                        stim_epochs = mouse_res.DataHelper.get_stim_epochs(
+                            before=0.5, after=0.5
+                        )
+                        if stim_epochs is not None and len(stim_epochs) > 0:
+                            valid_epochs = valid_epochs.set_diff(
+                                stim_epochs
+                            ).drop_short_intervals(0.001)
+                    except Exception:
+                        pass
+
+                    mouse_peth = compute_gap_protected_peth(
+                        sess_times=sess_times,
+                        pred_loss=pred_loss,
+                        rip_times=rip_ts.restrict(valid_epochs).times(),
+                        window_size=window,
+                        valid_epochs=valid_epochs,
+                    )
+
+                    if mouse_peth is not None and mouse_peth.shape[1] > 0:
+                        pooled_peth_dict[suff][win_idx].append(mouse_peth)
+
+                    if lfp is not None:
+                        curr_lfp = lfp.as_tsd().restrict(valid_epochs)
+                        if renorm:
+                            try:
+                                # apply z score norm with baseline values (ie no stim)
+                                lfp_mean = np.nanmean(curr_lfp.values)
+                                lfp_std = np.nanstd(curr_lfp.values)
+                                if lfp_std > 0:
+                                    curr_lfp = (curr_lfp - lfp_mean) / lfp_std
+                            except Exception as e:
+                                warn(f"Renormalization failed for {idx}: {e}")
+                                continue
+
+                        mouse_lfp_peth = compute_perievent(
+                            data=curr_lfp,
+                            events=rip_ts.restrict(valid_epochs),
+                            window=(win_min, win_max),
+                        )
+                        if hasattr(lfp, "unload"):
+                            lfp.unload()
+                        if mouse_lfp_peth is not None and mouse_lfp_peth.shape[1] > 0:
+                            pooled_lfp_dict[suff][win_idx].append(mouse_lfp_peth)
+
+        # 5. Concatenate PETHs across all mice onto a Universal Time Grid
+        final_peth_dict = {suff: [] for suff in formatted_suffixes}
+        final_lfp_dict = {suff: [] for suff in formatted_suffixes}
+
+        for suff in formatted_suffixes:
+            for i in range(len(time_windows)):
+                # --- PROCESS LOSS PETH ---
+                peth_list = pooled_peth_dict[suff][i]
+                if not peth_list:
+                    final_peth_dict[suff].append(None)
+                else:
+                    # 1. Define the Universal Time Axis from the first valid mouse
+                    common_time = peth_list[0].index.values
+                    standardized_dfs = []
+
+                    # 2. Interpolate all subsequent PETHs onto the Universal Axis
+                    for p in peth_list:
+                        df_p = p.as_dataframe()
+                        combined_index = np.union1d(df_p.index.values, common_time)
+                        # Reindex to combine both, linearly interpolate the gaps, then extract exactly the common_time
+                        df_aligned = (
+                            df_p.reindex(combined_index)
+                            .interpolate(method="index")
+                            .reindex(common_time)
+                        )
+                        standardized_dfs.append(df_aligned)
+
+                    concatenated_df = pd.concat(standardized_dfs, axis=1)
+                    concatenated_df.columns = range(concatenated_df.shape[1])
+                    merged_peth = TsdFrame(
+                        t=concatenated_df.index.values, d=concatenated_df.values
+                    )
+                    final_peth_dict[suff].append(merged_peth)
+
+                # --- PROCESS LFP PETH ---
+                lfp_list = pooled_lfp_dict[suff][i]
+                if not lfp_list:
+                    final_lfp_dict[suff].append(None)
+                else:
+                    # LFP runs at high sampling rate, so it gets its own Universal Axis
+                    common_time_lfp = lfp_list[0].index.values
+                    standardized_lfp_dfs = []
+
+                    for lfp_peth in lfp_list:
+                        df_l = lfp_peth.as_dataframe()
+                        combined_index = np.union1d(df_l.index.values, common_time_lfp)
+                        df_aligned = (
+                            df_l.reindex(combined_index)
+                            .interpolate(method="index")
+                            .reindex(common_time_lfp)
+                        )
+                        standardized_lfp_dfs.append(df_aligned)
+
+                    concatenated_lfp = pd.concat(standardized_lfp_dfs, axis=1)
+                    concatenated_lfp.columns = range(concatenated_lfp.shape[1])
+                    merged_lfp = TsdFrame(
+                        t=concatenated_lfp.index.values, d=concatenated_lfp.values
+                    )
+                    final_lfp_dict[suff].append(merged_lfp)
+
+        # 6. Plot
+        ripple_analysis_utils.plot_peth_losspredict(
+            peth_dict=final_peth_dict,
+            time_windows=time_windows,
+            epoch_labels=formatted_suffixes,
+            folder_figures=folder if save else None,
+            window_size=window,
+            filename_prefix=f"cohort_lossWakeRipples_PETH_{metric}{'_renorm' if renorm else ''}",
+            metric=metric,
+            lfp_peth_dict=final_lfp_dict,
+        )
+
+        return final_peth_dict, final_lfp_dict, time_windows, formatted_suffixes
+
+    def compare_ann_vs_bayes(
+        self,
+        phases: Optional[List[str]] = None,
+        winMS: Optional[Union[int, List[int]]] = None,
+        agg_func: Literal["median", "mean"] = "median",
+        use_mov_epochs: bool = True,
+        outlier_iqr_mult: float = 1.5,
+        remove_outliers: bool = False,
+        label_outliers: bool = True,
+        chance_eucl: Optional[float] = None,
+        chance_lin: Optional[float] = None,
+        show_chance: bool = True,
+        plot: bool = True,
+        save_path: Optional[str] = None,
+        show: bool = True,
+    ) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Compare ANN vs. Bayesian decoding accuracy (2D Euclidean & 1D Linear errors)
+        across phases during active movement (`mov` epochs), with optional outlier
+        removal, chance-level reference lines, paired statistical tests, and outlier labeling.
+        """
+
+        if (
+            not hasattr(self, "results_df")
+            or self.results_df is None
+            or self.results_df.empty
+        ):
+            raise ValueError(
+                "results_df is empty. Run convert_to_df() or retrain_bayes_all_mice() first."
+            )
+
+        df = self.results_df.reset_index().copy()
+        mouse_col = "mouse_name" if "mouse_name" in df.columns else "mouse"
+        bayes_2d_col = "bayesPred"
+
+        required = [
+            mouse_col,
+            "phase",
+            "winMS",
+            "featurePred",
+            "featureTrue",
+            bayes_2d_col,
+            "linearPred",
+            "linearTrue",
+            "bayesLinPred",
+        ]
+        missing = [c for c in required if c not in df.columns]
+        if missing:
+            raise ValueError(f"Missing required columns in results_df: {missing}")
+
+        df["phase_clean"] = df["phase"].astype(str).str.lstrip("_")
+
+        if phases is not None:
+            target_phases = [str(p).lstrip("_") for p in phases]
+            df = df[df["phase_clean"].isin(target_phases)]
+        else:
+            canonical_order = ["training", "pre", "cond", "post", "extinction"]
+            present = df["phase_clean"].unique().tolist()
+            target_phases = [p for p in canonical_order if p in present] + [
+                p
+                for p in present
+                if p not in canonical_order and "sleep" not in p.lower()
+            ]
+            df = df[df["phase_clean"].isin(target_phases)]
+
+        if winMS is not None:
+            win_list = (
+                [int(winMS)]
+                if isinstance(winMS, (int, np.integer))
+                else [int(w) for w in winMS]
+            )
+            df = df[df["winMS"].astype(int).isin(win_list)]
+
+        reducer = np.nanmedian if agg_func == "median" else np.nanmean
+        per_mouse_rows = []
+
+        for _, row in df.iterrows():
+            times = (
+                np.asarray(row["timeNN"]).reshape(-1)
+                if "timeNN" in row and row["timeNN"] is not None
+                else np.array([])
+            )
+            ann_xy_raw = np.asarray(row["featurePred"], dtype=np.float64)
+            bayes_xy_raw = np.asarray(row[bayes_2d_col], dtype=np.float64)
+            true_xy_raw = np.asarray(row["featureTrue"], dtype=np.float64)
+            ann_lin = np.asarray(row["linearPred"], dtype=np.float64).reshape(-1)
+            bayes_lin = np.asarray(row["bayesLinPred"], dtype=np.float64).reshape(-1)
+            true_lin = np.asarray(row["linearTrue"], dtype=np.float64).reshape(-1)
+
+            if ann_xy_raw.ndim < 2 or bayes_xy_raw.ndim < 2 or true_xy_raw.ndim < 2:
+                continue
+            if (
+                ann_xy_raw.shape[1] < 2
+                or bayes_xy_raw.shape[1] < 2
+                or true_xy_raw.shape[1] < 2
+            ):
+                continue
+
+            n_frames = min(
+                len(ann_xy_raw),
+                len(bayes_xy_raw),
+                len(true_xy_raw),
+                len(ann_lin),
+                len(bayes_lin),
+                len(true_lin),
+                len(times) if len(times) > 0 else len(ann_lin),
+            )
+            if n_frames == 0:
+                continue
+
+            ann_xy = ann_xy_raw[:n_frames, :2] * EC
+            bayes_xy = bayes_xy_raw[:n_frames, :2] * EC
+            true_xy = true_xy_raw[:n_frames, :2] * EC
+            ann_lin = ann_lin[:n_frames]
+            bayes_lin = bayes_lin[:n_frames]
+            true_lin = true_lin[:n_frames]
+            times_sub = (
+                times[:n_frames]
+                if len(times) >= n_frames
+                else np.arange(n_frames, dtype=float)
+            )
+
+            mov_mask = None
+            if (
+                use_mov_epochs
+                and callable(inEpochsMask)
+                and "results" in row
+                and row["results"] is not None
+            ):
+                res_obj = row["results"]
+                dh = getattr(
+                    res_obj, "DataHelper", getattr(res_obj, "data_helper", None)
+                )
+                if dh is not None:
+                    try:
+                        if not hasattr(dh, "mov_epochs") or dh.mov_epochs is None:
+                            dh.get_mov_epochs()
+                        mov_mask = (
+                            inEpochsMask(times_sub, dh.mov_epochs)
+                            .astype(bool)
+                            .reshape(-1)
+                        )
+                    except Exception:
+                        mov_mask = None
+
+            if mov_mask is None or len(mov_mask) != n_frames:
+                if "speedMask" in row and row["speedMask"] is not None:
+                    sm = np.asarray(row["speedMask"], dtype=bool).reshape(-1)
+                    mov_mask = (
+                        sm[:n_frames]
+                        if len(sm) >= n_frames
+                        else np.ones(n_frames, dtype=bool)
+                    )
+                else:
+                    mov_mask = np.ones(n_frames, dtype=bool)
+
+            valid = (
+                mov_mask
+                & (~np.isnan(ann_xy).any(axis=1))
+                & (~np.isnan(bayes_xy).any(axis=1))
+                & (~np.isnan(true_xy).any(axis=1))
+                & (~np.isnan(ann_lin))
+                & (~np.isnan(bayes_lin))
+                & (~np.isnan(true_lin))
+            )
+            if not np.any(valid):
+                continue
+
+            ann_eucl_err = np.linalg.norm(ann_xy[valid] - true_xy[valid], axis=1)
+            bayes_eucl_err = np.linalg.norm(bayes_xy[valid] - true_xy[valid], axis=1)
+            ann_lin_err = np.abs(ann_lin[valid] - true_lin[valid])
+            bayes_lin_err = np.abs(bayes_lin[valid] - true_lin[valid])
+
+            mouse_id = (
+                f"{row[mouse_col]}_{row['manipe']}"
+                if "manipe" in row and pd.notna(row["manipe"])
+                else str(row[mouse_col])
+            )
+
+            per_mouse_rows.append(
+                {
+                    "mouse_id": mouse_id,
+                    "mouse_name": str(row[mouse_col]),
+                    "manipe": str(row["manipe"])
+                    if "manipe" in row and pd.notna(row["manipe"])
+                    else "",
+                    "phase": row["phase_clean"],
+                    "winMS": int(row["winMS"]),
+                    "n_mov_frames": int(np.sum(valid)),
+                    "ann_eucl": float(reducer(ann_eucl_err)),
+                    "bayes_eucl": float(reducer(bayes_eucl_err)),
+                    "ann_lin": float(reducer(ann_lin_err)),
+                    "bayes_lin": float(reducer(bayes_lin_err)),
+                }
+            )
+
+        per_mouse_df = pd.DataFrame(per_mouse_rows)
+        if per_mouse_df.empty:
+            raise ValueError(
+                "No valid movement frames found across selected phases/windows."
+            )
+
+        per_mouse_df = per_mouse_df.groupby(
+            ["mouse_id", "mouse_name", "manipe", "phase", "winMS"], as_index=False
+        ).agg(
+            {
+                "n_mov_frames": "sum",
+                "ann_eucl": "mean",
+                "bayes_eucl": "mean",
+                "ann_lin": "mean",
+                "bayes_lin": "mean",
+            }
+        )
+
+        # Tukey upper-fence outlier detection (Q3 + outlier_iqr_mult * IQR)
+        def _flag_outliers(vals: np.ndarray) -> np.ndarray:
+            if len(vals) < 4:
+                return np.zeros(len(vals), dtype=bool)
+            q25, q75 = np.percentile(vals, [25, 75])
+            iqr = q75 - q25
+            if iqr <= 1e-12:
+                return np.zeros(len(vals), dtype=bool)
+            return vals > (q75 + outlier_iqr_mult * iqr)
+
+        def _holm_bonferroni(p_vals: List[float]) -> List[float]:
+            m = len(p_vals)
+            if m == 0:
+                return []
+            order = np.argsort(p_vals)
+            adjusted = np.empty(m, dtype=np.float64)
+            running_max = 0.0
+            for rank, idx in enumerate(order):
+                p_adj = min(1.0, p_vals[idx] * (m - rank))
+                running_max = max(running_max, p_adj)
+                adjusted[idx] = running_max
+            return adjusted.tolist()
+
+        def _p_to_stars(p: float) -> str:
+            if np.isnan(p):
+                return "n/a"
+            if p < 1e-4:
+                return "****"
+            if p < 1e-3:
+                return "***"
+            if p < 1e-2:
+                return "**"
+            if p < 0.05:
+                return "*"
+            return "ns"
+
+        stats_rows = []
+        outlier_records = []
+        filtered_mouse_frames = []
+
+        for w_val, w_grp in per_mouse_df.groupby("winMS", sort=True):
+            phase_order = [p for p in target_phases if p in w_grp["phase"].unique()]
+            for ph in phase_order:
+                sub = (
+                    w_grp[w_grp["phase"] == ph]
+                    .dropna(subset=["ann_eucl", "bayes_eucl", "ann_lin", "bayes_lin"])
+                    .reset_index(drop=True)
+                )
+                if len(sub) < 2:
+                    continue
+
+                out_mask_any = np.zeros(len(sub), dtype=bool)
+
+                for metric_key, metric_label in [
+                    ("eucl", "Euclidean_2D"),
+                    ("lin", "Linear_1D"),
+                ]:
+                    a_raw = sub[f"ann_{metric_key}"].to_numpy()
+                    b_raw = sub[f"bayes_{metric_key}"].to_numpy()
+                    diff_raw = b_raw - a_raw
+
+                    out_ann = _flag_outliers(a_raw)
+                    out_bay = _flag_outliers(b_raw)
+                    out_diff = _flag_outliers(np.abs(diff_raw))
+                    any_out = out_ann | out_bay | out_diff
+                    out_mask_any |= any_out
+
+                    for idx_o in np.where(any_out)[0]:
+                        reasons = []
+                        if out_ann[idx_o]:
+                            reasons.append("ANN_high_err")
+                        if out_bay[idx_o]:
+                            reasons.append("Bayes_high_err")
+                        if out_diff[idx_o]:
+                            reasons.append("Large_delta")
+                        outlier_records.append(
+                            {
+                                "winMS": int(w_val),
+                                "phase": ph,
+                                "metric": metric_label,
+                                "mouse_name": sub.loc[idx_o, "mouse_name"],
+                                "manipe": sub.loc[idx_o, "manipe"],
+                                "ANN_err": round(float(a_raw[idx_o]), 4),
+                                "Bayes_err": round(float(b_raw[idx_o]), 4),
+                                "Bayes_minus_ANN": round(float(diff_raw[idx_o]), 4),
+                                "reason": "+".join(reasons),
+                            }
+                        )
+
+                    keep_idx = (
+                        ~any_out if remove_outliers else np.ones(len(sub), dtype=bool)
+                    )
+                    if np.sum(keep_idx) < 2:
+                        keep_idx = np.ones(len(sub), dtype=bool)
+
+                    a = a_raw[keep_idx]
+                    b = b_raw[keep_idx]
+                    diff = b - a
+
+                    ann_out_names = sub.loc[out_ann, "mouse_name"].tolist()
+                    bay_out_names = sub.loc[out_bay, "mouse_name"].tolist()
+
+                    try:
+                        w_stat, w_pval = stats.wilcoxon(a, b, zero_method="wilcox")
+                    except ValueError:
+                        w_stat, w_pval = np.nan, 1.0
+
+                    t_stat, t_pval = stats.ttest_rel(a, b)
+                    sd_diff = float(np.std(diff, ddof=1))
+                    cohen_dz = float(np.mean(diff) / sd_diff) if sd_diff > 0 else np.nan
+                    win_rate = float(np.mean(a < b))
+
+                    chance_ref = chance_eucl if metric_key == "eucl" else chance_lin
+                    ann_below_chance_frac = (
+                        float(np.mean(a < chance_ref))
+                        if chance_ref is not None
+                        else np.nan
+                    )
+                    bayes_below_chance_frac = (
+                        float(np.mean(b < chance_ref))
+                        if chance_ref is not None
+                        else np.nan
+                    )
+
+                    stats_rows.append(
+                        {
+                            "winMS": int(w_val),
+                            "phase": ph,
+                            "metric": metric_label,
+                            "n_mice": int(len(a)),
+                            "n_removed_outliers": int(np.sum(keep_idx == False))
+                            if remove_outliers
+                            else 0,
+                            f"ANN_{agg_func}_of_mice": float(reducer(a)),
+                            "ANN_IQR": float(
+                                np.percentile(a, 75) - np.percentile(a, 25)
+                            ),
+                            f"Bayes_{agg_func}_of_mice": float(reducer(b)),
+                            "Bayes_IQR": float(
+                                np.percentile(b, 75) - np.percentile(b, 25)
+                            ),
+                            "ANN_mean": float(np.mean(a)),
+                            "ANN_sem": float(stats.sem(a)) if len(a) > 1 else np.nan,
+                            "Bayes_mean": float(np.mean(b)),
+                            "Bayes_sem": float(stats.sem(b)) if len(b) > 1 else np.nan,
+                            "median_diff_Bayes_minus_ANN": float(np.median(diff)),
+                            "ANN_beats_Bayes_frac": win_rate,
+                            "chance_level": float(chance_ref)
+                            if chance_ref is not None
+                            else np.nan,
+                            "ANN_better_than_chance_frac": ann_below_chance_frac,
+                            "Bayes_better_than_chance_frac": bayes_below_chance_frac,
+                            "cohen_dz": cohen_dz,
+                            "wilcoxon_stat": float(w_stat)
+                            if np.isfinite(w_stat)
+                            else np.nan,
+                            "wilcoxon_p": float(w_pval),
+                            "ttest_stat": float(t_stat)
+                            if np.isfinite(t_stat)
+                            else np.nan,
+                            "ttest_p": float(t_pval),
+                            "ANN_outliers": ", ".join(ann_out_names)
+                            if ann_out_names
+                            else "-",
+                            "Bayes_outliers": ", ".join(bay_out_names)
+                            if bay_out_names
+                            else "-",
+                        }
+                    )
+
+                sub_plot = (
+                    sub[~out_mask_any].reset_index(drop=True)
+                    if (remove_outliers and np.sum(~out_mask_any) >= 2)
+                    else sub.copy()
+                )
+                filtered_mouse_frames.append(sub_plot)
+
+        stats_df = pd.DataFrame(stats_rows)
+        if not stats_df.empty:
+            stats_df["wilcoxon_p_holm"] = np.nan
+            stats_df["ttest_p_holm"] = np.nan
+            for (_, _), idx in stats_df.groupby(["winMS", "metric"]).groups.items():
+                stats_df.loc[idx, "wilcoxon_p_holm"] = _holm_bonferroni(
+                    stats_df.loc[idx, "wilcoxon_p"].tolist()
+                )
+                stats_df.loc[idx, "ttest_p_holm"] = _holm_bonferroni(
+                    stats_df.loc[idx, "ttest_p"].tolist()
+                )
+            stats_df["sig"] = stats_df["wilcoxon_p_holm"].apply(_p_to_stars)
+
+        if outlier_records:
+            mode_tag = "REMOVED" if remove_outliers else "FLAGGED ONLY"
+            print(f"=== DETECTED OUTLIER MICE ({mode_tag}, IQR rule) ===")
+            print(pd.DataFrame(outlier_records).to_string(index=False))
+
+        plot_df = (
+            pd.concat(filtered_mouse_frames, ignore_index=True)
+            if filtered_mouse_frames
+            else per_mouse_df
+        )
+
+        # 5. Paired Visualization with Chance Line & Optional Outlier Annotations
+        if plot and not stats_df.empty:
+            for w_val, w_grp in plot_df.groupby("winMS", sort=True):
+                phase_order = [p for p in target_phases if p in w_grp["phase"].unique()]
+                fig, axes = plt.subplots(1, 2, figsize=(13.8, 6.0), dpi=150)
+
+                for ax, (metric_key, metric_label, ylabel, c_val) in zip(
+                    axes,
+                    [
+                        (
+                            "eucl",
+                            "Euclidean_2D",
+                            f"{agg_func.capitalize()} 2D Euclidean Error (cm)",
+                            chance_eucl,
+                        ),
+                        (
+                            "lin",
+                            "Linear_1D",
+                            f"{agg_func.capitalize()} 1D Linear Error",
+                            chance_lin,
+                        ),
+                    ],
+                ):
+                    x_positions = np.arange(len(phase_order))
+                    offset = 0.16
+
+                    for i, ph in enumerate(phase_order):
+                        sub = (
+                            w_grp[w_grp["phase"] == ph]
+                            .dropna(subset=[f"ann_{metric_key}", f"bayes_{metric_key}"])
+                            .reset_index(drop=True)
+                        )
+                        a = sub[f"ann_{metric_key}"].to_numpy()
+                        b = sub[f"bayes_{metric_key}"].to_numpy()
+                        m_names = sub["mouse_name"].astype(str).tolist()
+
+                        out_ann = _flag_outliers(a)
+                        out_bay = _flag_outliers(b)
+                        out_diff = _flag_outliers(np.abs(b - a))
+
+                        for idx_m, (ai, bi) in enumerate(zip(a, b)):
+                            is_pair_out = (
+                                out_ann[idx_m] or out_bay[idx_m] or out_diff[idx_m]
+                            )
+                            ax.plot(
+                                [i - offset, i + offset],
+                                [ai, bi],
+                                color="#c0392b" if is_pair_out else "0.65",
+                                alpha=0.85 if is_pair_out else 0.45,
+                                lw=1.3 if is_pair_out else 0.9,
+                                zorder=2 if is_pair_out else 1,
+                            )
+
+                        bp_ann = ax.boxplot(
+                            a,
+                            positions=[i - offset],
+                            widths=0.22,
+                            patch_artist=True,
+                            showfliers=False,
+                            zorder=2,
+                        )
+                        bp_bay = ax.boxplot(
+                            b,
+                            positions=[i + offset],
+                            widths=0.22,
+                            patch_artist=True,
+                            showfliers=False,
+                            zorder=2,
+                        )
+                        for patch in bp_ann["boxes"]:
+                            patch.set_facecolor("#2b5c8f")
+                            patch.set_alpha(0.75)
+                        for patch in bp_bay["boxes"]:
+                            patch.set_facecolor("#d95f02")
+                            patch.set_alpha(0.75)
+                        for med in bp_ann["medians"] + bp_bay["medians"]:
+                            med.set_color("black")
+                            med.set_linewidth(1.5)
+
+                        ax.scatter(
+                            np.full_like(a, i - offset),
+                            a,
+                            color="#2b5c8f",
+                            s=np.where(out_ann, 34, 18),
+                            edgecolor=np.where(out_ann, "black", "none"),
+                            lw=0.8,
+                            alpha=0.9,
+                            zorder=3,
+                            label="ANN" if i == 0 else "",
+                        )
+                        ax.scatter(
+                            np.full_like(b, i + offset),
+                            b,
+                            color="#d95f02",
+                            s=np.where(out_bay, 34, 18),
+                            edgecolor=np.where(out_bay, "black", "none"),
+                            lw=0.8,
+                            alpha=0.9,
+                            zorder=3,
+                            label="Bayes (Pynapple)" if i == 0 else "",
+                        )
+
+                        if label_outliers and not remove_outliers:
+                            for idx_m in np.where(out_ann | out_diff)[0]:
+                                ax.annotate(
+                                    m_names[idx_m],
+                                    xy=(i - offset, a[idx_m]),
+                                    xytext=(-5, 2),
+                                    textcoords="offset points",
+                                    ha="right",
+                                    va="bottom",
+                                    fontsize=7.2,
+                                    fontweight="bold",
+                                    color="#1b3b5c",
+                                )
+                            for idx_m in np.where(out_bay | out_diff)[0]:
+                                ax.annotate(
+                                    m_names[idx_m],
+                                    xy=(i + offset, b[idx_m]),
+                                    xytext=(5, 2),
+                                    textcoords="offset points",
+                                    ha="left",
+                                    va="bottom",
+                                    fontsize=7.2,
+                                    fontweight="bold",
+                                    color="#8c3b00",
+                                )
+
+                        row_stat = stats_df[
+                            (stats_df["winMS"] == w_val)
+                            & (stats_df["phase"] == ph)
+                            & (stats_df["metric"] == metric_label)
+                        ]
+                        if not row_stat.empty:
+                            sig_str = row_stat["sig"].iloc[0]
+                            p_val_h = row_stat["wilcoxon_p_holm"].iloc[0]
+                            y_top = max(np.max(a), np.max(b)) * 1.08
+                            h_bar = y_top * 0.03
+                            ax.plot(
+                                [i - offset, i - offset, i + offset, i + offset],
+                                [y_top, y_top + h_bar, y_top + h_bar, y_top],
+                                lw=1.1,
+                                color="black",
+                            )
+                            ax.text(
+                                i,
+                                y_top + h_bar * 1.15,
+                                f"{sig_str}\n(p={p_val_h:.2g})",
+                                ha="center",
+                                va="bottom",
+                                fontsize=8.5,
+                            )
+
+                    if show_chance and c_val is not None and np.isfinite(c_val):
+                        ax.axhline(
+                            float(c_val),
+                            color="#444444",
+                            ls="--",
+                            lw=1.3,
+                            zorder=1,
+                            label=f"Chance ({float(c_val):.2f})",
+                        )
+
+                    ax.set_xticks(x_positions)
+                    ax.set_xticklabels(phase_order, fontsize=11)
+                    ax.set_ylabel(ylabel, fontsize=10.5)
+                    ax.set_title(
+                        f"{metric_label.replace('_', ' ')} (mov epochs)", fontsize=12
+                    )
+                    ax.spines["top"].set_visible(False)
+                    ax.spines["right"].set_visible(False)
+                    ax.set_ylim(bottom=0, top=ax.get_ylim()[1] * 1.16)
+                    if metric_key == "eucl":
+                        ax.legend(frameon=False, loc="upper left")
+
+                out_suffix = " [outliers removed]" if remove_outliers else ""
+                fig.suptitle(
+                    f"ANN vs. Pynapple Bayesian Decoding — Window {w_val} ms (N={w_grp['mouse_id'].nunique()} mice){out_suffix}",
+                    fontsize=13,
+                    fontweight="bold",
+                )
+                fig.tight_layout()
+                if save_path is not None:
+                    base, ext = os.path.splitext(save_path)
+                    out_file = f"{base}_{w_val}ms{ext or '.png'}"
+                    fig.savefig(out_file, dpi=200)
+                if show:
+                    plt.show()
+                else:
+                    plt.close(fig)
+
+        return stats_df, per_mouse_df
 
 
 def split_mouse_manipe(s_key):
@@ -17243,6 +20218,12 @@ def _process_single_mouse(
     """
     mouse_dfs = []
     str_mouse_nb = str(mouse_nb)
+    if exp_index is not None and exp_index != 0:
+        # look if last part of manipe & mouse_full_name is a digit (exp index) and remove it if it matches the current exp_index
+        if mouse_full_name[-1] == str(exp_index):
+            mouse_full_name = mouse_full_name[: -len(str(exp_index))].rstrip("_")
+            manipe = manipe[: -len(str(exp_index))].rstrip("_")
+
     mouse_full_name_exp = (
         f"{mouse_full_name}_exp{exp_index}"
         if exp_index is not None and exp_index != 0
@@ -17307,6 +20288,152 @@ def _process_single_mouse(
         mouse_dfs.append(sub_df)
 
     return mouse_dfs
+
+
+def compute_benchenane_rate(rs_tsd, epoch, threshold):
+    if epoch is None or len(epoch) == 0:
+        return np.nan
+    restricted = rs_tsd.restrict(epoch)
+    vals = restricted.values
+    if len(vals) < 3:
+        return np.nan
+    dt = np.median(np.diff(restricted.times()))
+    min_distance = max(1, int(0.1 / dt))
+    peaks, _ = find_peaks(vals, height=threshold, distance=min_distance)
+    tot_time_sec = np.sum([en - st for st, en in zip(epoch.start, epoch.end)])
+    return len(peaks) / tot_time_sec if tot_time_sec > 0 else np.nan
+
+
+def compute_rs_feature(
+    rs_tsd,
+    epoch,
+    rs_metric,
+    threshold_val=None,
+    threshold_sd=DEFAULT_THRESHOLD_SD,
+    baseline_tsd=None,
+):
+    if epoch is None or len(epoch) == 0:
+        return np.nan
+    vals = rs_tsd.restrict(epoch).values
+    if len(vals) == 0:
+        return np.nan
+
+    if rs_metric == "rate":
+        if threshold_val is not None:
+            th = threshold_val
+        else:
+            base_vals = baseline_tsd.values if baseline_tsd is not None else vals
+            th = np.nanmean(base_vals) + threshold_sd * np.nanstd(base_vals)
+        return compute_benchenane_rate(rs_tsd, epoch, threshold=th)
+    elif rs_metric == "mean":
+        return float(np.mean(vals))
+    elif rs_metric == "median":
+        return float(np.median(vals))
+    elif rs_metric == "max":
+        return float(np.max(vals))
+    else:
+        raise ValueError(
+            f"Unknown rs metric {rs_metric}. Was expecting one of 'rate', 'mean', 'median', 'max'."
+        )
+
+
+def compute_and_plot_spatial_map(
+    rs_target, pos_tsd, target_ep, ax, benchenane_th, n_bins_2d, allowed_mask
+):
+    """Helper function to compute and plot the spatial rate map for a given assembly."""
+    if len(rs_target) > 0:
+        dt = np.median(np.diff(rs_target.times()))
+        min_distance = max(1, int(0.1 / dt))
+        peak_idxs, _ = find_peaks(
+            rs_target.values, height=benchenane_th, distance=min_distance
+        )
+
+        if len(peak_idxs) > 5:
+            peak_times = rs_target.times()[peak_idxs]
+            rs_events = TsGroup({0: Ts(t=peak_times)})
+
+            tc_2d = compute_tuning_curves(
+                data=rs_events,
+                features=pos_tsd,
+                epochs=target_ep,
+                bins=n_bins_2d,
+                range=[(0, 1), (0, 1)],
+            )
+            smoothed = np.empty_like(tc_2d.values)
+            for i in range(tc_2d.values.shape[0]):
+                smoothed[i] = topological_smooth(tc_2d.values[i], allowed_mask.T, 5)
+            tc_2d.values = smoothed
+            assembly_rate_map = tc_2d.values[0].T
+        else:
+            assembly_rate_map = np.zeros((n_bins_2d, n_bins_2d))
+    else:
+        assembly_rate_map = np.zeros((n_bins_2d, n_bins_2d))
+
+    assembly_rate_map[~allowed_mask] = np.nan
+    ax.imshow(assembly_rate_map, origin="lower", extent=[0, 1, 0, 1], cmap="cmc.batlow")
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    return assembly_rate_map
+
+
+def get_assemblies(
+    react_dict,
+    ep_pre,
+    ep_post,
+    rs_metric,
+    threshold_val=None,
+    threshold_sd=DEFAULT_THRESHOLD_SD,
+    sort_by="rs",
+    min_members=5,
+    force_members=None,
+):
+    """Evaluates assemblies and returns them sorted either by Delta RS ('rs') or PC Index ('variance')."""
+    rs_templates = react_dict["rs"]
+    all_weights = react_dict["eigenvectors"]
+    assembly_scores = []
+
+    for t_idx, rs_tsd in rs_templates.items():
+        w = all_weights[:, t_idx].copy()
+        if np.abs(np.min(w)) > np.max(w):
+            w = -w
+
+        n_cells = len(w)
+        th_w = 1.0 / np.sqrt(max(n_cells, 1))
+
+        valid_members = np.sum(w > th_w)
+        if valid_members < min_members:
+            if valid_members >= 3:
+                pass  # Acceptable fallback
+            else:
+                continue  # Skip if fewer than 3 cells contribute
+
+        metric_pre = compute_rs_feature(
+            rs_tsd,
+            ep_pre,
+            rs_metric,
+            threshold_val=threshold_val,
+            threshold_sd=threshold_sd,
+            baseline_tsd=rs_tsd.restrict(ep_pre),
+        )
+        metric_post = compute_rs_feature(
+            rs_tsd,
+            ep_post,
+            rs_metric,
+            threshold_val=threshold_val,
+            threshold_sd=threshold_sd,
+            baseline_tsd=rs_tsd.restrict(ep_pre),
+        )
+        delta_rs = metric_post - metric_pre
+
+        assembly_scores.append((t_idx, delta_rs, rs_tsd))
+
+    if sort_by == "rs":
+        assembly_scores.sort(key=lambda x: x[1], reverse=True)  # Delta RS descending
+    elif sort_by == "variance":
+        assembly_scores.sort(key=lambda x: x[0])  # PC index ascending (0, 1, 2...)
+
+    return assembly_scores
 
 
 # Example usage:

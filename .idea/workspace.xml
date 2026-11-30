@@ -3,23 +3,35 @@
   <component name="AutoImportSettings">
     <option name="autoReloadType" value="ALL" />
   </component>
-  <component name="BackgroundAgentGlobalSettings">
-    <option name="selectedModelId" value="auto" />
-  </component>
   <component name="ChangeListManager">
-    <list default="true" id="3cfad8b9-6a73-412b-9b22-5217c669773f" name="Changes" comment="">
-      <change afterPath="$PROJECT_DIR$/.idea/ai_toolkit.xml" afterDir="false" />
+    <list default="true" id="e834adb7-a1ff-4427-8810-b63b25bdcebe" name="Changes" comment="">
+      <change afterPath="$PROJECT_DIR$/.idea_backup/neuroencoders.iml" afterDir="false" />
+      <change afterPath="$PROJECT_DIR$/.idea_backup/neuroencoders@1.iml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/ai_toolkit.xml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/dictionaries/project.xml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/inspectionProfiles/Project_Default.xml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/jsLibraryMappings.xml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/misc.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/misc.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/modules.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/modules.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/neuroencoders.iml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/neuroencoders.iml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/neuroencoders@1.iml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/other.xml" beforeDir="false" />
+      <change beforePath="$PROJECT_DIR$/.idea/pyLspTools.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/pyLspTools.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/extractTsd.m" beforeDir="false" afterPath="$PROJECT_DIR$/extractTsd.m" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroEncoder" beforeDir="false" afterPath="$PROJECT_DIR$/neuroEncoder" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/fullEncoder/an_network.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/fullEncoder/an_network.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/fullEncoder/nnUtils.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/fullEncoder/nnUtils.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/neuroencoders/importData/gui_elements.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/importData/gui_elements.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/neuroencoders/importData/juliaData/spikeFilter_withStride.jl" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/importData/juliaData/spikeFilter_withStride.jl" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/resultAnalysis/paper_figures.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/resultAnalysis/paper_figures.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/resultAnalysis/paper_figures_sleep.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/resultAnalysis/paper_figures_sleep.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/resultAnalysis/print_results.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/resultAnalysis/print_results.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/resultAnalysis/ripple_analysis_utils.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/resultAnalysis/ripple_analysis_utils.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/neuroencoders/simpleBayes/decode_bayes.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/simpleBayes/decode_bayes.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/utils/MOBS_Functions.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/utils/MOBS_Functions.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/neuroencoders/utils/PathForExperiments.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/utils/PathForExperiments.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/utils/global_classes.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/utils/global_classes.py" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/neuroencoders/utils/viz_params.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/utils/viz_params.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/neuroencoders/utils/wrappers.py" beforeDir="false" afterPath="$PROJECT_DIR$/neuroencoders/utils/wrappers.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/notebooks/ResultsLoader_newMice.ipynb" beforeDir="false" afterPath="$PROJECT_DIR$/notebooks/ResultsLoader_newMice.ipynb" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/runAllMice.py" beforeDir="false" afterPath="$PROJECT_DIR$/runAllMice.py" afterDir="false" />
@@ -29,108 +41,11 @@
     <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
     <option name="LAST_RESOLUTION" value="IGNORE" />
   </component>
-  <component name="CopilotChats">
-    <option name="panelChat">
-      <chat>
-        <option name="activeSessionId" value="05b6ad42-1a00-4955-83a5-50eb26de0539" />
-        <option name="sessions">
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="05b6ad42-1a00-4955-83a5-50eb26de0539" />
-            <option name="modeId" value="Agent" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="status" value="Completed" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="77e7a529-d6ff-4f48-9233-3bec3a240464" />
-            <option name="modeId" value="Agent" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="8e1fbf9f-fac5-489d-9ca1-31dbdf774618" />
-            <option name="modeId" value="Agent" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="99a12f84-850d-48c6-9a5a-c1953b313e98" />
-            <option name="modeId" value="Agent" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="968ec759-129a-491e-9c55-4306a3998583" />
-            <option name="modeId" value="Ask" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="75a14cf0-e82b-43b9-a494-13a96a74656c" />
-            <option name="modeId" value="Ask" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="cb2e54db-c256-41dd-aa72-362c382fb47b" />
-            <option name="modeId" value="Ask" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="0bc2a9b7-6bab-4167-b770-4184640c0c2c" />
-            <option name="modeId" value="Ask" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-          <session>
-            <option name="chatType" value="PANEL" />
-            <option name="id" value="af3b7f62-9ee5-4076-99c4-a093dd67b1af" />
-            <option name="modeId" value="Ask" />
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-            <option name="targetType" value="LOCAL" />
-          </session>
-        </option>
-        <option name="type" value="PANEL" />
-      </chat>
-    </option>
-  </component>
-  <component name="CopilotPersistence">
-    <persistenceIdMap>
-      <entry key="_/home/mickey/Documents/Theotime/neuroEncoders" value="3DOwvJfVMLQIgzKkQAiMvtDqTCw" />
-    </persistenceIdMap>
-  </component>
-  <component name="CopilotUserSelectedModel">
-    <selectedModels>
-      <entry key="agent-panel" value="Auto" />
-      <entry key="inline" value="Auto" />
-      <entry key="chat-panel" value="Auto" />
-    </selectedModels>
-  </component>
-  <component name="FlaskConsoleOptions" custom-start-script="import sys; print('Python %s on %s' % (sys.version, sys.platform)); sys.path.extend([WORKING_DIR_AND_PYTHON_PATHS])&#10;from flask.cli import ScriptInfo, NoAppException&#10;for module in [&quot;main.py&quot;, &quot;wsgi.py&quot;, &quot;app.py&quot;]:&#10;    try: locals().update(ScriptInfo(app_import_path=module, create_app=None).load_app().make_shell_context()); print(&quot;\nFlask App: %s&quot; % app.import_name); break&#10;    except NoAppException: pass" module-name="neuroencoders" is-module-sdk="true">
+  <component name="FlaskConsoleOptions" custom-start-script="import sys; print('Python %s on %s' % (sys.version, sys.platform)); sys.path.extend([WORKING_DIR_AND_PYTHON_PATHS])&#10;from flask.cli import ScriptInfo, NoAppException&#10;for module in [&quot;main.py&quot;, &quot;wsgi.py&quot;, &quot;app.py&quot;]:&#10;    try: locals().update(ScriptInfo(app_import_path=module, create_app=None).load_app().make_shell_context()); print(&quot;\nFlask App: %s&quot; % app.import_name); break&#10;    except NoAppException: pass">
     <envs>
       <env key="FLASK_APP" value="app" />
     </envs>
     <option name="myCustomStartScript" value="import sys; print('Python %s on %s' % (sys.version, sys.platform)); sys.path.extend([WORKING_DIR_AND_PYTHON_PATHS])&#10;from flask.cli import ScriptInfo, NoAppException&#10;for module in [&quot;main.py&quot;, &quot;wsgi.py&quot;, &quot;app.py&quot;]:&#10;    try: locals().update(ScriptInfo(app_import_path=module, create_app=None).load_app().make_shell_context()); print(&quot;\nFlask App: %s&quot; % app.import_name); break&#10;    except NoAppException: pass" />
-    <option name="myUseModuleSdk" value="true" />
-    <option name="myModuleName" value="neuroencoders" />
     <option name="myEnvs">
       <map>
         <entry key="FLASK_APP" value="app" />
@@ -140,411 +55,80 @@
   <component name="Git.Settings">
     <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
   </component>
-  <component name="GitHubPullRequestSearchHistory">{
-  &quot;lastFilter&quot;: {
-    &quot;state&quot;: &quot;OPEN&quot;,
-    &quot;assignee&quot;: &quot;theodchrn&quot;
-  }
-}</component>
-  <component name="GithubPullRequestsUISettings">{
-  &quot;selectedUrlAndAccountId&quot;: {
-    &quot;url&quot;: &quot;git@github.com:MobsLab/neuroEncoders.git&quot;,
-    &quot;accountId&quot;: &quot;d903e366-364b-44d3-af2b-b92716e09995&quot;
-  }
-}</component>
-  <component name="HighlightingSettingsPerFile">
-    <setting file="file://$PROJECT_DIR$/.venv/lib/python3.12/site-packages/pynapple/core/ts_group.py" root0="SKIP_INSPECTION" />
-    <setting file="file://$PROJECT_DIR$/.venv/lib/python3.12/site-packages/sklearn/decomposition/_fastica.py" root0="SKIP_INSPECTION" />
-  </component>
-  <component name="ProblemsViewState">
-    <option name="selectedTabId" value="CurrentFile" />
-    <option name="showPreview" value="true" />
-  </component>
   <component name="ProjectColorInfo">{
+  &quot;customColor&quot;: &quot;&quot;,
   &quot;associatedIndex&quot;: 6
 }</component>
-  <component name="ProjectId" id="3DOwvJfVMLQIgzKkQAiMvtDqTCw" />
-  <component name="ProjectSessionTemplates">
-    <option name="inlineTemplate">
-      <template>
-        <option name="modeId" value="InlineAgent" />
-        <option name="model">
-          <model>
-            <option name="modelType" value="builtin_family" />
-            <option name="modelValue" value="auto" />
-          </model>
-        </option>
-        <option name="targetType" value="LOCAL" />
-      </template>
-    </option>
-    <option name="panelTemplate">
-      <template>
-        <option name="modeId" value="Ask" />
-        <option name="model">
-          <model>
-            <option name="modelType" value="builtin_id" />
-            <option name="modelValue" value="auto" />
-          </model>
-        </option>
-        <option name="targetType" value="LOCAL" />
-      </template>
-    </option>
-  </component>
+  <component name="ProjectId" id="3MBu5XaMOvRqyTWJqGFTYz4B17y" />
   <component name="ProjectViewState">
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
   <component name="PropertiesComponent">{
   &quot;keyToString&quot;: {
-    &quot;ASKED_SHARE_PROJECT_CONFIGURATION_FILES&quot;: &quot;true&quot;,
     &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
-    &quot;Python.MOBS_Functions.executor&quot;: &quot;Debug&quot;,
-    &quot;Python.umap_try.executor&quot;: &quot;Debug&quot;,
     &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
-    &quot;RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
     &quot;RunOnceActivity.typescript.service.memoryLimit.init&quot;: &quot;true&quot;,
     &quot;SHARE_PROJECT_CONFIGURATION_FILES&quot;: &quot;true&quot;,
+    &quot;ai.playground.ignore.import.keys.banner.in.settings&quot;: &quot;true&quot;,
     &quot;codeWithMe.voiceChat.enabledByDefault&quot;: &quot;false&quot;,
-    &quot;copilot.chat.legacySessionMetadata.migrated&quot;: &quot;true&quot;,
     &quot;git-widget-placeholder&quot;: &quot;dev/working__on&quot;,
-    &quot;javascript.nodejs.core.library.configured.version&quot;: &quot;18.19.1&quot;,
-    &quot;javascript.nodejs.core.library.typings.version&quot;: &quot;18.19.130&quot;,
-    &quot;javascript.preferred.runtime.type.id&quot;: &quot;node&quot;,
     &quot;last_opened_file_path&quot;: &quot;/home/mickey/Documents/Theotime/neuroEncoders/notebooks&quot;,
-    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
-    &quot;node.js.detected.package.tslint&quot;: &quot;true&quot;,
-    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
-    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
     &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
-    &quot;python.packages.toolwindow.project.migrated.to.right.top.v2&quot;: &quot;true&quot;,
-    &quot;run.code.analysis.last.selected.profile&quot;: &quot;pProject Default&quot;,
-    &quot;settings.editor.selected.configurable&quot;: &quot;com.intellij.pycharm.community.ide.impl.configuration.PythonContentEntriesConfigurable&quot;,
+    &quot;settings.editor.selected.configurable&quot;: &quot;preferences.pluginManager&quot;,
     &quot;vue.rearranger.settings.migration&quot;: &quot;true&quot;
   }
 }</component>
-  <component name="PyConsoleOptionsProvider">
-    <option name="myPythonConsoleState">
-      <console-settings custom-start-script="import sys; print('Python %s on %s' % (sys.version, sys.platform))&#10;sys.path.extend([WORKING_DIR_AND_PYTHON_PATHS])" module-name="neuroencoders" is-module-sdk="true">
-        <option name="myCustomStartScript" value="import sys; print('Python %s on %s' % (sys.version, sys.platform))&#10;sys.path.extend([WORKING_DIR_AND_PYTHON_PATHS])" />
-        <option name="myUseModuleSdk" value="true" />
-        <option name="myModuleName" value="neuroencoders" />
-      </console-settings>
-    </option>
-  </component>
-  <component name="PyDebuggerOptionsProvider">
-    <option name="mySaveCallSignatures" value="true" />
-    <option name="mySupportGeventDebugging" value="true" />
-    <option name="myDropIntoDebuggerOnFailedTests" value="true" />
-    <option name="myDebuggerBackend" value="DEBUGPY" />
-  </component>
   <component name="RecentsManager">
     <key name="CopyFile.RECENT_KEYS">
       <recent name="$PROJECT_DIR$/notebooks" />
     </key>
   </component>
-  <component name="RunManager">
-    <configuration name="umap_try" type="PythonConfigurationType" factoryName="Python" temporary="true" nameIsGenerated="true">
-      <module name="neuroencoders" />
-      <option name="ENV_FILES" value="" />
-      <option name="INTERPRETER_OPTIONS" value="" />
-      <option name="PARENT_ENVS" value="true" />
-      <envs>
-        <env name="PYTHONUNBUFFERED" value="1" />
-      </envs>
-      <option name="SDK_HOME" value="" />
-      <option name="WORKING_DIRECTORY" value="$PROJECT_DIR$/notebooks" />
-      <option name="IS_MODULE_SDK" value="false" />
-      <option name="ADD_CONTENT_ROOTS" value="true" />
-      <option name="ADD_SOURCE_ROOTS" value="true" />
-      <option name="DEBUG_JUST_MY_CODE" value="false" />
-      <EXTENSION ID="PythonCoverageRunConfigurationExtension" runner="coverage.py" />
-      <option name="RUN_TOOL" value="" />
-      <option name="SCRIPT_NAME" value="$PROJECT_DIR$/notebooks/umap_try.py" />
-      <option name="PARAMETERS" value="" />
-      <option name="SHOW_COMMAND_LINE" value="false" />
-      <option name="EMULATE_TERMINAL" value="false" />
-      <option name="MODULE_MODE" value="false" />
-      <option name="REDIRECT_INPUT" value="false" />
-      <option name="INPUT_FILE" value="" />
-      <method v="2" />
-    </configuration>
-    <recent_temporary>
-      <list>
-        <item itemvalue="Python.umap_try" />
-      </list>
-    </recent_temporary>
-  </component>
   <component name="SharedIndexes">
     <attachedChunks>
       <set>
-        <option value="bundled-js-predefined-d6986cc7102b-4abd2a77f808-JavaScript-PY-262.10968.92" />
-        <option value="bundled-python-sdk-73a66231627c-5bd6d13a2a75-com.jetbrains.pycharm.pro.sharedIndexes.bundled-PY-262.10968.92" />
+        <option value="bundled-js-predefined-d6986cc7102b-9b0f141eb926-JavaScript-PY-253.33813.122" />
+        <option value="bundled-python-sdk-a7c6da21df56-6d6dccd035ac-com.jetbrains.pycharm.pro.sharedIndexes.bundled-PY-253.33813.122" />
       </set>
     </attachedChunks>
   </component>
   <component name="TaskManager">
     <task active="true" id="Default" summary="Default task">
-      <changelist id="3cfad8b9-6a73-412b-9b22-5217c669773f" name="Changes" comment="" />
-      <created>1778166652891</created>
+      <changelist id="e834adb7-a1ff-4427-8810-b63b25bdcebe" name="Changes" comment="" />
+      <created>1791204783164</created>
       <option name="number" value="Default" />
       <option name="presentableId" value="Default" />
-      <updated>1778166652891</updated>
-      <workItem from="1778166656959" duration="15000" />
-      <workItem from="1778166687018" duration="76000" />
-      <workItem from="1778171359908" duration="143000" />
-      <workItem from="1778171515633" duration="76000" />
-      <workItem from="1778173662263" duration="31000" />
-      <workItem from="1778173743811" duration="4986000" />
-      <workItem from="1778504828110" duration="215000" />
-      <workItem from="1778505112250" duration="5981000" />
-      <workItem from="1778513145213" duration="183000" />
-      <workItem from="1778513341005" duration="1729000" />
-      <workItem from="1778577670450" duration="7827000" />
-      <workItem from="1778589622180" duration="276000" />
-      <workItem from="1778590425984" duration="6505000" />
-      <workItem from="1778611258343" duration="6018000" />
-      <workItem from="1778670738469" duration="1388000" />
-      <workItem from="1778677086950" duration="6535000" />
-      <workItem from="1778684677272" duration="5594000" />
-      <workItem from="1778690317179" duration="2970000" />
-      <workItem from="1778748710010" duration="6336000" />
-      <workItem from="1779021559832" duration="301000" />
-      <workItem from="1779021892300" duration="1584000" />
-      <workItem from="1779031363070" duration="200000" />
-      <workItem from="1779031675443" duration="20000" />
-      <workItem from="1779031712185" duration="9607000" />
-      <workItem from="1779109164733" duration="23000" />
-      <workItem from="1779109289832" duration="1000" />
-      <workItem from="1779280820175" duration="316000" />
-      <workItem from="1779282776455" duration="14491000" />
-      <workItem from="1779298698096" duration="1874000" />
-      <workItem from="1779804259830" duration="7954000" />
-      <workItem from="1779893371145" duration="3986000" />
-      <workItem from="1779958926849" duration="1771000" />
-      <workItem from="1779966633352" duration="39815000" />
-      <workItem from="1780008555429" duration="1365000" />
-      <workItem from="1780010731241" duration="1214000" />
-      <workItem from="1780056286813" duration="3135000" />
-      <workItem from="1780068456542" duration="10927000" />
-      <workItem from="1780146209221" duration="5900000" />
-      <workItem from="1780167618595" duration="5800000" />
-      <workItem from="1780249230864" duration="5485000" />
-      <workItem from="1780312874153" duration="19881000" />
-      <workItem from="1780390528708" duration="6871000" />
-      <workItem from="1780399980793" duration="2423000" />
-      <workItem from="1780402870784" duration="22059000" />
-      <workItem from="1780479429185" duration="1892000" />
-      <workItem from="1780503205092" duration="626000" />
-      <workItem from="1780505697171" duration="202000" />
-      <workItem from="1780513270016" duration="3327000" />
-      <workItem from="1780564396025" duration="324000" />
-      <workItem from="1780566700172" duration="342000" />
-      <workItem from="1780583032904" duration="2537000" />
-      <workItem from="1780586456351" duration="8766000" />
-      <workItem from="1781012993189" duration="90000" />
-      <workItem from="1781707544819" duration="18000" />
-      <workItem from="1781707602751" duration="82000" />
-      <workItem from="1781707699852" duration="526000" />
-      <workItem from="1781708247049" duration="261000" />
-      <workItem from="1781708534772" duration="40000" />
-      <workItem from="1784797170720" duration="12000" />
-      <workItem from="1784797212826" duration="496000" />
-      <workItem from="1784798059782" duration="143000" />
-      <workItem from="1784808438549" duration="12240000" />
-      <workItem from="1784885261477" duration="115000" />
-      <workItem from="1784885394179" duration="53000" />
-      <workItem from="1784885461912" duration="140000" />
-      <workItem from="1784885621828" duration="7637000" />
-      <workItem from="1786352986807" duration="340000" />
-      <workItem from="1786367653901" duration="7765000" />
-      <workItem from="1786376118051" duration="33684000" />
-      <workItem from="1786542052687" duration="11583000" />
-      <workItem from="1786622168243" duration="2558000" />
-      <workItem from="1786960590179" duration="6277000" />
-      <workItem from="1786981625879" duration="2606000" />
-      <workItem from="1787072003536" duration="2714000" />
-      <workItem from="1787128024262" duration="2069000" />
-      <workItem from="1787133907558" duration="299000" />
-      <workItem from="1787140697460" duration="5643000" />
-      <workItem from="1787147220959" duration="5596000" />
-      <workItem from="1787153002885" duration="3962000" />
-      <workItem from="1787216509809" duration="3634000" />
-      <workItem from="1787228874570" duration="1676000" />
-      <workItem from="1787235414864" duration="1951000" />
-      <workItem from="1787237800738" duration="5247000" />
-      <workItem from="1788169543790" duration="5812000" />
-      <workItem from="1788178656490" duration="1236000" />
-      <workItem from="1788180346412" duration="12124000" />
-      <workItem from="1788258987575" duration="2805000" />
-      <workItem from="1788267847424" duration="1000000" />
-      <workItem from="1788269011340" duration="8335000" />
-      <workItem from="1788352472347" duration="2247000" />
-      <workItem from="1788357886216" duration="485000" />
-      <workItem from="1788428839928" duration="1560000" />
-      <workItem from="1788519848210" duration="9245000" />
-      <workItem from="1788529258157" duration="11432000" />
-      <workItem from="1788782580525" duration="14089000" />
-      <workItem from="1788857352998" duration="500000" />
-      <workItem from="1788857871595" duration="8894000" />
-      <workItem from="1788869485489" duration="607000" />
-      <workItem from="1788871185005" duration="982000" />
-      <workItem from="1788877933117" duration="1810000" />
-      <workItem from="1788883769823" duration="3041000" />
-      <workItem from="1788946138392" duration="817000" />
-      <workItem from="1788947404320" duration="2870000" />
-      <workItem from="1788952992964" duration="15450000" />
-      <workItem from="1788968917322" duration="668000" />
-      <workItem from="1788969762340" duration="581000" />
-      <workItem from="1788970672389" duration="363000" />
-      <workItem from="1789031539589" duration="2476000" />
-      <workItem from="1789034226728" duration="9937000" />
-      <workItem from="1789467512985" duration="13564000" />
-      <workItem from="1789551696844" duration="9999000" />
-      <workItem from="1790068427898" duration="3186000" />
-      <workItem from="1790076749002" duration="4903000" />
-      <workItem from="1790082114462" duration="2365000" />
-      <workItem from="1790084841154" duration="9941000" />
-      <workItem from="1790153388211" duration="1093000" />
-      <workItem from="1790155221089" duration="1553000" />
-      <workItem from="1790175774172" duration="2587000" />
-      <workItem from="1790240278788" duration="10694000" />
-      <workItem from="1790252418003" duration="1358000" />
-      <workItem from="1790326056951" duration="7769000" />
-      <workItem from="1790597427969" duration="7284000" />
-      <workItem from="1790605128126" duration="5131000" />
-      <workItem from="1790685344188" duration="9071000" />
-      <workItem from="1790760905313" duration="715000" />
-      <workItem from="1790763885207" duration="8390000" />
-      <workItem from="1790845209073" duration="8064000" />
-      <workItem from="1790855262821" duration="23918000" />
-      <workItem from="1790931471919" duration="1353000" />
-      <workItem from="1790933081463" duration="1687000" />
-      <workItem from="1790935024381" duration="16523000" />
-      <workItem from="1791197383727" duration="3232000" />
-      <workItem from="1791212463722" duration="2486000" />
-      <workItem from="1791276938071" duration="4768000" />
-      <workItem from="1791284562932" duration="1359000" />
-      <workItem from="1791286724275" duration="16702000" />
-      <workItem from="1791377647906" duration="606000" />
-      <workItem from="1791465579002" duration="1334000" />
-      <workItem from="1791538230685" duration="18280000" />
-      <workItem from="1791809977587" duration="49000" />
-      <workItem from="1791810061640" duration="13032000" />
-      <workItem from="1791977908030" duration="12292000" />
-      <workItem from="1791991260243" duration="7450000" />
-      <workItem from="1792054587401" duration="5373000" />
-      <workItem from="1792063365831" duration="4153000" />
-      <workItem from="1792067861518" duration="6807000" />
-      <workItem from="1792150353567" duration="7590000" />
+      <updated>1791204783164</updated>
+      <workItem from="1794836102036" duration="350000" />
+      <workItem from="1794836818803" duration="11348000" />
+      <workItem from="1794920472665" duration="16378000" />
+      <workItem from="1794997313001" duration="4230000" />
+      <workItem from="1795012147170" duration="10509000" />
+      <workItem from="1795084163000" duration="14269000" />
+      <workItem from="1795103118723" duration="4741000" />
+      <workItem from="1795447199153" duration="6881000" />
+      <workItem from="1795516314057" duration="21275000" />
+      <workItem from="1795647222270" duration="63000" />
+      <workItem from="1795647300124" duration="825000" />
+      <workItem from="1795648609489" duration="617000" />
+      <workItem from="1795688505094" duration="5024000" />
+      <workItem from="1795780063898" duration="1548000" />
+      <workItem from="1795783794102" duration="12296000" />
+      <workItem from="1795817002489" duration="11681000" />
+      <workItem from="1795971595784" duration="942000" />
+      <workItem from="1795973083189" duration="23319000" />
+      <workItem from="1796000234110" duration="3595000" />
+      <workItem from="1796029783600" duration="45000" />
+      <workItem from="1796029856241" duration="2023000" />
+      <workItem from="1796043404962" duration="6380000" />
+      <workItem from="1796052613496" duration="1105000" />
+      <workItem from="1796054935538" duration="260000" />
+      <workItem from="1796055648238" duration="6810000" />
     </task>
     <servers />
   </component>
   <component name="TypeScriptGeneratedFilesManager">
     <option name="version" value="3" />
-    <option name="additionalRoots">
-      <list>
-        <option value="$PROJECT_DIR$/.venv-temp/lib/python3.12/site-packages/panel/dist/dts" />
-        <option value="$PROJECT_DIR$/.venv-temp/lib64/python3.12/site-packages/panel/dist/dts" />
-      </list>
-    </option>
-  </component>
-  <component name="Vcs.Log.Tabs.Properties">
-    <option name="TAB_STATES">
-      <map>
-        <entry key="MAIN">
-          <value>
-            <State />
-          </value>
-        </entry>
-      </map>
-    </option>
-  </component>
-  <component name="XDebuggerManager">
-    <breakpoint-manager>
-      <breakpoints>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/resultAnalysis/paper_figures.py</url>
-          <line>3466</line>
-          <option name="timeStamp" value="10" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/importData/rawdata_parser.py</url>
-          <line>930</line>
-          <option name="timeStamp" value="36" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/importData/rawdata_parser.py</url>
-          <line>938</line>
-          <option name="timeStamp" value="37" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/importData/rawdata_parser.py</url>
-          <line>982</line>
-          <option name="timeStamp" value="38" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/importData/rawdata_parser.py</url>
-          <line>1250</line>
-          <option name="timeStamp" value="40" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/neuroencoders/importData/rawdata_parser.py</url>
-          <line>1079</line>
-          <option name="timeStamp" value="41" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/notebooks/umap_try.py</url>
-          <line>291</line>
-          <option name="timeStamp" value="46" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/notebooks/umap_try.py</url>
-          <line>131</line>
-          <option name="timeStamp" value="47" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="python-line">
-          <url>file://$PROJECT_DIR$/notebooks/umap_try.py</url>
-          <line>126</line>
-          <option name="timeStamp" value="48" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="jupyter-line">
-          <url>file://$PROJECT_DIR$/notebooks/debugtest.ipynb</url>
-          <line>4469</line>
-          <option name="timeStamp" value="7" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="jupyter-line">
-          <url>file://$PROJECT_DIR$/notebooks/debugtest.ipynb</url>
-          <line>4440</line>
-          <option name="timeStamp" value="9" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="jupyter-line">
-          <url>file://$PROJECT_DIR$/notebooks/cond_pre_analysis.ipynb</url>
-          <line>2021</line>
-          <option name="timeStamp" value="14" />
-        </line-breakpoint>
-        <line-breakpoint enabled="true" suspend="THREAD" type="jupyter-line">
-          <url>file://$PROJECT_DIR$/notebooks/NotebookKarim_ResultsLoader_PAG.ipynb</url>
-          <line>1099</line>
-          <option name="timeStamp" value="31" />
-        </line-breakpoint>
-      </breakpoints>
-      <default-breakpoints>
-        <breakpoint type="python-exception">
-          <properties notifyOnlyOnFirst="true" notifyOnTerminate="true" exception="BaseException">
-            <option name="notifyOnTerminate" value="true" />
-            <option name="notifyOnlyOnFirst" value="true" />
-          </properties>
-        </breakpoint>
-      </default-breakpoints>
-    </breakpoint-manager>
-  </component>
-  <component name="github-copilot-workspace">
-    <instructionFileLocations>
-      <option value=".github/instructions" />
-    </instructionFileLocations>
-    <promptFileLocations>
-      <option value=".github/prompts" />
-    </promptFileLocations>
   </component>
 </project>

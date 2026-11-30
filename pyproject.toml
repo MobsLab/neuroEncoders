@@ -56,6 +56,7 @@ dependencies = [
     "pykeops>=2.3",
     "hdf5plugin>=7.1.0",
     "zstd>=1.5.7.2",
+    "certifi>=2026.5.20",
 ]
 
 [project.optional-dependencies]

@@ -13,7 +13,6 @@ an_network module for training and managing LSTM and spiking neural networks.
 import os
 
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"  # Only show errors, not warnings
-import os
 import warnings
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -26,10 +25,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import tensorflow as tf
+import wandb
 from keras import ops as kops
 from tqdm import tqdm
-
-import wandb
+from wandb.integration.keras import WandbMetricsLogger
 
 # Get utility functions
 from neuroencoders.fullEncoder import nnUtils
@@ -50,7 +49,9 @@ from neuroencoders.fullEncoder.nnUtils import (
     MaskedSequential,
     MaskingLayer,
     MemoryUsageCallbackExtended,
+    MultiTokenSpatialDensityHead,
     NeuralDataAugmentation,
+    OrdinalPositionalEncoding,
     PlotContrastiveWeightsCallback,
     PositionError2D,
     PositionalEncoding,
@@ -59,13 +60,14 @@ from neuroencoders.fullEncoder.nnUtils import (
     SpikeNet1D,
     SpikeNet2D,
     SpikeSequenceProcessor,
+    SpikeTokenDropout,
     TransformerEncoderBlock,
     TransformerIdentityAuditCallback,
     UMazeProjectionLayer,
     UnMaskingLayer,
     UnsupervisedReconstructionLoss,
+    VQReconstructionCallback,
     VQVisualizerCallback,
-    VectorQuantizer,
     WandBErrorMapCallback,
 )
 from neuroencoders.importData.epochs_management import get_epochs_mask, inEpochsMask
@@ -76,7 +78,6 @@ from neuroencoders.utils.global_classes import (
     Project,
     SpatialConstraintsMixin,
 )
-from wandb.integration.keras import WandbMetricsLogger
 
 
 # We generate a model with the functional Model interface in tensorflow
@@ -668,8 +669,6 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     no_cnn=getattr(self.params, "no_cnn", False),
                     apply_input_normalization=not self.preprocess_normalization,
                     name=f"spikeNet_{group}",
-                    # ),
-                    # name=f"timedist_spikeNet_{group}",
                 )
                 for group in range(self.params.nGroups)
             ]
@@ -678,7 +677,8 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 self.params,
                 self.max_nb_spikes,
                 self.max_spikes_per_group,
-                conv_dim,
+                conv_dim=conv_dim,
+                deviceName=self.deviceName,
             )
             self.spike_sequence_processor = SpikeSequenceProcessor(
                 spike_encoder=self.spike_encoder,
@@ -692,33 +692,24 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 name="spike_sequence_processor",
             )
 
-            if getattr(self.params, "use_vq_bottleneck", False):
-                self.vq_bottleneck = VectorQuantizer(
-                    num_embeddings=256,
-                    embedding_dim=self.params.nFeatures,
-                    commitment_cost=0.25,
-                    name="vq_bottleneck",
-                    device=self.deviceName,
-                    variational=False,
+            if getattr(self.params, "use_waveform_autoencoder", False):
+                # decoder part of the VAE for waveform reconstruction
+                self.waveform_decoder = MaskedSequential(
+                    [
+                        tf.keras.layers.Dense(
+                            self.params.sequence_output_dim,
+                            activation="silu",
+                            name="recon_dense_1",
+                        ),
+                        tf.keras.layers.Dense(
+                            max(self.params.nChannelsPerGroup) * 32,
+                            activation="linear",
+                            name="recon_out",
+                        ),
+                    ],
+                    name="waveform_decoder",
+                    no_mask_return=False,
                 )
-                if getattr(self.params, "use_waveform_autoencoder", False):
-                    # decoder part of the VAE for waveform reconstruction
-                    self.waveform_decoder = MaskedSequential(
-                        [
-                            tf.keras.layers.Dense(
-                                self.params.sequence_output_dim,
-                                activation="silu",
-                                name="recon_dense_1",
-                            ),
-                            tf.keras.layers.Dense(
-                                max(self.params.nChannelsPerGroup) * 32,
-                                activation="linear",
-                                name="recon_out",
-                            ),
-                        ],
-                        name="waveform_decoder",
-                        no_mask_return=False,
-                    )
             if self.project_transformer:
                 self.transformer_projection = tf.keras.layers.Dense(
                     self.params.sequence_output_dim,
@@ -747,6 +738,12 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             )
             self.lstmdropOutLayer = tf.keras.layers.Dropout(
                 kwargs.get("dropoutLSTM", self.params.dropoutLSTM)
+            )
+            self.token_dropout_rate = float(
+                kwargs.get(
+                    "token_dropout_rate",
+                    getattr(self.params, "token_dropout_rate", 0.10),
+                )
             )
 
             # LSTMs
@@ -794,30 +791,53 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             else:
                 self.isTransformer = True
 
-                # Transformer Encoder (Part 1: up to pooling)
-                encoder_layers = []
-                encoder_layers.append(
-                    PositionalEncoding(
+                self.positional_encoding_type = getattr(
+                    self.params, "positional_encoding_type", "sinusoidal"
+                )
+                if self.positional_encoding_type == "sinusoidal":
+                    pos_encoding = PositionalEncoding(
                         max_len=self.max_nb_spikes,
                         d_model=self.params.sequence_output_dim,
                         device=self.deviceName,
+                        name="positional_encoding",
                     )
-                )
+                elif self.positional_encoding_type == "ordinal":
+                    pos_encoding = OrdinalPositionalEncoding(
+                        max_len=self.max_nb_spikes,
+                        d_model=self.params.sequence_output_dim,
+                        device=self.deviceName,
+                        name="ordinal_positional_encoding",
+                    )
+                else:
+                    raise ValueError(
+                        f"Unknown positional_encoding_type: {self.positional_encoding_type}. Must be 'sinusoidal' or 'ordinal'."
+                    )
+                # Transformer Encoder (Part 1: up to pooling)
+                encoder_layers = []
+                encoder_layers.append(pos_encoding)
+                weight_decay = float(getattr(self.params, "weight_decay_layers", 0.0))
 
-                for _ in range(self.params.lstmLayers):
+                for i in range(self.params.lstmLayers):
                     encoder_layers.append(
                         TransformerEncoderBlock(
                             d_model=self.params.sequence_output_dim,
                             num_heads=self.params.nHeads,
                             ff_dim1=self.params.ff_dim1,
                             dropout_rate=self.params.dropoutLSTM,
+                            weight_decay=weight_decay,
                             device=self.deviceName,
                             residual=kwargs.get("transformer_residual", True),
+                            name=f"transformer_encoder_block_{i}",
                         )
                     )
+                encoder_layers.append(
+                    tf.keras.layers.LayerNormalization(
+                        epsilon=1e-6, name="transformer_output_norm"
+                    )
+                )
 
                 self.transformer_encoder = MaskedSequential(
-                    encoder_layers, name="transformer_encoder", no_mask_return=True
+                    encoder_layers, name="transformer_encoder", no_mask_return=False
                 )
 
                 # Add Pooling Layer after Encoder
@@ -841,12 +861,13 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     [
                         tf.keras.layers.Dense(
                             int(self.params.TransformerDenseSize1),
-                            kernel_regularizer="l2",
+                            kernel_regularizer=tf.keras.regularizers.l2(weight_decay),
                             activation="silu",
                         ),  # custom loss for heatmaps
+                        tf.keras.layers.Dropout(self.params.dropoutLSTM),
                         tf.keras.layers.Dense(
                             int(self.params.TransformerDenseSize2),
-                            kernel_regularizer="l2",
+                            kernel_regularizer=tf.keras.regularizers.l2(weight_decay),
                             activation="silu",
                         ),
                     ],
@@ -865,7 +886,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         "grid_size",
                         getattr(self.params, "GaussianGridSize", DEFAULT_GRIDSIZE),
                     )
-                    self.multi_token_head = nnUtils.MultiTokenSpatialDensityHead(
+                    self.multi_token_head = MultiTokenSpatialDensityHead(
                         dense_size_1=self.params.TransformerDenseSize1,
                         dense_size_2=self.params.TransformerDenseSize2,
                         k_steps=self.k_steps,
@@ -873,6 +894,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         grid_size=grid_size,
                         n_bins=grid_size[0] * grid_size[1],
                         num_heads=self.params.nHeads,
+                        positional_encoding_type=self.positional_encoding_type,
                         name="multi_token_density_head",
                     )
                     continue
@@ -909,13 +931,13 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                                 self.params.sequence_output_dim // 2,
                                 activation="silu",
                                 name=name + "_dense1",
-                                kernel_regularizer="l2",
+                                kernel_regularizer=None,
                             ),
                             tf.keras.layers.Dense(
                                 spec["dim"],
                                 activation=spec["activation"],
                                 name=name + "_dense2",
-                                kernel_regularizer="l2",
+                                kernel_regularizer=None,
                             ),
                         ],
                         name=name + "_head",
@@ -994,7 +1016,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         x = allFeatures
 
         # 1. Get the full 3D sequence from the encoder
-        sequence_output = self.transformer_encoder(x)
+        sequence_output = self.transformer_encoder(x, mask=mymask)
 
         # # 2. Pool it to 2D for the standard decoder
         # pooled_latent = self.global_pool(sequence_output)
@@ -1059,39 +1081,38 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 mymask  # Ensure the mask is set for downstream layers
             )
 
-            # VQ Bottleneck on non-embedded features (no shank ID)
-            if getattr(self.params, "use_vq_bottleneck", False):
-                print("Using VQ Bottleneck for latent representation.")
-                embedded_features = self.vq_bottleneck(embedded_features, mask=mymask)
-                # Re-apply the mask just to ensure downstream Keras layers behave safely
-                embedded_features._keras_mask = mymask
-
-                if getattr(self.params, "use_waveform_autoencoder", False):
-                    print("Using waveform autoencoder for reconstruction.")
-                    recon_features = self.waveform_decoder(
-                        embedded_features, mask=mymask
-                    )
-                    recon_features_after_loss = UnsupervisedReconstructionLoss(
-                        loss_weight=5.0
-                    )([recon_features, gathered_raw_waveforms, mymask])
-
-            # moved from SpikeSequenceProcessor: we apply here anatomical embedding and projection to the final sequence output dimension if needed
+            # VQ bottleneck is now part on spike sequence processor, so we just project our words in higher dimension
             x = embedded_features
             if self.project_transformer:
                 x = self.transformer_projection(x)
-
             x = self.anatomical_embedding([x, self.inputGroups])
             x._keras_mask = mymask
+
+            # VQ Bottleneck on non-embedded features (no shank ID)
+            if getattr(self.params, "use_waveform_autoencoder", False):
+                print("Using waveform autoencoder for reconstruction.")
+                recon_features = self.waveform_decoder(x, mask=mymask)
+                recon_features_after_loss = UnsupervisedReconstructionLoss(
+                    loss_weight=1.0
+                )([recon_features, gathered_raw_waveforms, mymask])
             # size is (NbBatch, NbTotSpikeDetected, nGroups*nFeatures/embed_dim)
 
             # renormalize the features to have zero mean and unit variance across the sequence dimension after anatomical embedding and dropout, but before LSTM/Transformer
             x = tf.keras.layers.LayerNormalization(
                 epsilon=1e-6, name="transformer_input_norm"
             )(x)
+
+            # On-the-fly Spike Token Dropout during training (drops entire spikes from attention & pooling)
+            if mymask is not None and self.token_dropout_rate > 0.0:
+                x, mymask = SpikeTokenDropout(
+                    rate=self.token_dropout_rate, name="token_dropout"
+                )([x, mymask])
+
             x._keras_mask = mymask
 
             allFeatures_raw = raw_sequence
-            transformer_input = self.dropoutLayer(x)
+            transformer_input = self.lstmdropOutLayer(x)
+            transformer_input._keras_mask = mymask
 
             if not self.isTransformer:
                 sequence_output, sumFeatures = self.apply_lstm_architecture(
@@ -1211,7 +1232,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             learning_rate=kwargs.get("lr", self.params.learningRates[0]),
             beta_1=0.9,
             beta_2=0.999,
-            epsilon=1e-04,
+            epsilon=1e-07,
             weight_decay=getattr(self.params, "weight_decay", 1e-4),
             # global_clipnorm=getattr(self.params, "global_clipnorm", 1.0),
             clipnorm=getattr(self.params, "clipnorm", 1.0),
@@ -1405,6 +1426,9 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             )
         for key in epochMask.keys():
             totMask[key] = speedMask * epochMask[key]
+            print(
+                f"applied speed filter to {key} mask, resulting in {np.sum(totMask[key])} samples."
+            )
 
         augmentation_config = NeuralDataAugmentation(device=self.deviceName, **kwargs)
 
@@ -1486,6 +1510,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     "Normalization statistics computed and updated in MODEL layers (legacy mode)."
                 )
 
+        useSpeedMask = kwargs.pop("useSpeedMask", True)
         if isinstance(windowSizeMS, int) or len(windowSizeMS) == 1:
             datasets, counts = self._dataset_loading_pipeline(
                 filename,
@@ -1493,6 +1518,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 behaviorData,
                 totMask,
                 augmentation_config,
+                useSpeedMask=useSpeedMask,
                 **kwargs,
             )
         elif isinstance(windowSizeMS, list):
@@ -1509,6 +1535,15 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     "Loading and preparing interleaved datasets for window sizes:",
                     window_sizes,
                 )
+
+                # Inside get_interleaved_dataset, when weights is None:
+                if weights is None and len(window_sizes) > 1:
+                    raw_w = np.sqrt(np.asarray(window_sizes, dtype=np.float32))
+                    weights = (raw_w / np.sum(raw_w)).tolist()
+                    print(
+                        f"Auto-computed multi-window sampling weights for {window_sizes}: {[round(w, 3) for w in weights]}"
+                    )
+
                 ## Get datasets
                 for ws in window_sizes:
                     # TODO: create helper function to generate the filename based on window size and stride factor, to avoid code duplication ?
@@ -1538,6 +1573,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         totMask,
                         augmentation_config,
                         is_interleaving_subdataset=True,
+                        useSpeedMask=useSpeedMask,
                         **kwargs,
                     )
                     if "train" in ds:
@@ -1548,11 +1584,17 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
                 # Interleave them
                 interleaved_ds_train = tf.data.Dataset.sample_from_datasets(
-                    sub_datasets_train, weights=weights, stop_on_empty_dataset=False
+                    sub_datasets_train,
+                    weights=weights,
+                    stop_on_empty_dataset=False,
+                    seed=42,
                 )
 
                 interleaved_ds_test = tf.data.Dataset.sample_from_datasets(
-                    sub_datasets_test, weights=weights, stop_on_empty_dataset=True
+                    sub_datasets_test,
+                    weights=weights,
+                    stop_on_empty_dataset=True,
+                    seed=42,
                 )
 
                 batch_size = kwargs.get("batch_size", self.params.batch_size)
@@ -1572,7 +1614,9 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
                 return interleaved_ds, sub_counts
 
-            datasets, subcounts = get_interleaved_dataset(windowSizeMS, **kwargs)
+            datasets, subcounts = get_interleaved_dataset(
+                sorted(windowSizeMS), **kwargs
+            )
             counts = subcounts[windowSizeMS.index(max(windowSizeMS))]
         else:
             raise ValueError(
@@ -1615,7 +1659,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             )
 
             # If keeping original, we have n_aug + 1 samples total
-            n_total_aug = n_aug + 1 if kwargs.get("keep_original", True) else n_aug
+            n_total_aug = n_aug + 1 if kwargs.get("keep_original", False) else n_aug
             # In your main pipeline where you calculate steps_per_epoch:
 
             if isinstance(windowSizeMS, list) and len(windowSizeMS) > 1:
@@ -1651,47 +1695,59 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             ).astype(int)
 
         print("Steps per epoch:", steps_per_epoch)
-
-        ## prepare contrastive visualizer callback
-        viz_batch = datasets["test"].take(5)
-        viz_inputs = []
-        viz_linpos = []
-        l_function = self.Linearizer.pykeops_linearization
-        for x, y in viz_batch.as_numpy_iterator():
-            viz_inputs.append(x)
-            if "lin" in self.params.target.lower():
-                viz_linpos.append(y["latent_contrastive"][:, 0])
-            else:
-                viz_linpos.append(l_function(y["latent_contrastive"][:, :2])[1])
-
-        if not isinstance(viz_inputs, list):
-            # means we've one only one batch pass
-            warnings.warn(
-                "Only one batch taken for visualization, consider increasing the number of batches for better insights."
+        raw_unique_steps = max(
+            1, int(np.sum(totMask["train"]) // self.params.batch_size)
+        )
+        max_steps_cap = (
+            raw_unique_steps * 12
+        )  # ~4 passes over unique training frames per epoch
+        if steps_per_epoch > max_steps_cap:
+            print(
+                f"Capping steps_per_epoch from {steps_per_epoch} -> {max_steps_cap} to prevent intra-epoch overfitting"
             )
-            viz_inputs = [viz_inputs]
-            viz_linpos = [viz_linpos]
-            print(f"viz inputs now looks like this: {viz_inputs}")
+            steps_per_epoch = max_steps_cap
 
         add_viz_callback = False
-        try:
-            viz_inputs = {
-                k: np.concatenate([batch[k] for batch in viz_inputs], axis=0)
-                for k in viz_inputs[0].keys()
-            }
-            try:
-                groups = viz_inputs["groups"]
-                neg1_counts = np.sum(groups == -1, axis=1)
-                best_row_idx = np.argmin(neg1_counts)
-            except KeyError:
-                best_row_idx = None
+        if getattr(self.params, "contrastive_loss", False):
+            ## prepare contrastive visualizer callback
+            viz_batch = datasets["test"].take(5)
+            viz_inputs = []
+            viz_linpos = []
+            l_function = self.Linearizer.pykeops_linearization
+            for x, y in viz_batch.as_numpy_iterator():
+                viz_inputs.append(x)
+                if "lin" in self.params.target.lower():
+                    viz_linpos.append(y["latent_contrastive"][:, 0])
+                else:
+                    viz_linpos.append(l_function(y["latent_contrastive"][:, :2])[1])
 
-            viz_linpos = np.concatenate(viz_linpos, axis=0)
-            add_viz_callback = True
-        except Exception as e:
-            print(
-                f"not enough batches taken for visualization so will skip, error was: {e}"
-            )
+            if not isinstance(viz_inputs, list):
+                # means we've one only one batch pass
+                warnings.warn(
+                    "Only one batch taken for visualization, consider increasing the number of batches for better insights."
+                )
+                viz_inputs = [viz_inputs]
+                viz_linpos = [viz_linpos]
+                print(f"viz inputs now looks like this: {viz_inputs}")
+
+            try:
+                viz_inputs = {
+                    k: np.concatenate([batch[k] for batch in viz_inputs], axis=0)
+                    for k in viz_inputs[0].keys()
+                }
+                try:
+                    groups = viz_inputs["groups"]
+                    neg1_counts = np.sum(groups == -1, axis=1)
+                    best_row_idx = np.argmin(neg1_counts)
+                except KeyError:
+                    best_row_idx = None
+
+                viz_linpos = np.concatenate(viz_linpos, axis=0)
+                add_viz_callback = True
+            except Exception as e:
+                print(
+                    f"not enough batches taken for visualization so will skip, error was: {e}"
+                )
 
         ### Train the model(s)
         # Train
@@ -1701,38 +1757,16 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
             if load_model and os.path.exists(os.path.dirname(checkpointPath[key])):
                 if key != "predLoss":
-                    print(
-                        "Loading the weights of the loss training model from",
-                        checkpointPath[key],
+                    loaded = self.try_load_model(
+                        winMS=winMS_max,
+                        model_path=checkpointPath[key],
+                        isPredLoss=False,
                     )
-
-                    try:
-                        try:
-                            self.model = tf.keras.models.load_model(
-                                os.path.join(
-                                    self.folderModels,
-                                    str(winMS_max),
-                                    "savedModels",
-                                    "full_model.keras",
-                                ),
-                            )
-                        except Exception as e:
-                            print(
-                                "Could not load the full model in keras format, trying to load weights only:",
-                                e,
-                            )
-                            self.model.load_weights(checkpointPath[key])
-                        loaded = True
-                    except Exception as e:
+                    if loaded:
                         print(
-                            "Error loading weights for",
-                            key,
-                            "from",
+                            "Loading the weights of the loss training model from",
                             checkpointPath[key],
-                            ":",
-                            e,
                         )
-
             if loaded:
                 print(
                     "loaded weights for", key, "model. Fine tune is set to", fine_tune
@@ -1764,32 +1798,19 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     print(f"Model loaded for {key}, skipping directly to next.")
                     continue
 
+            # -----------------------------------------------------------------
+            # 1. ONLY load foundation weights on a FRESH run (not when loaded=True)
+            # -----------------------------------------------------------------
             found_foundation_transformer = False
-            if os.path.exists(
-                os.path.join(
-                    Path(self.projectPath.folder).parent,
-                    "foundation_transformer",
-                    str(self.max_nb_spikes),
-                    "transformer.keras",
-                )
-            ):
-                try:
-                    loaded_transformer = tf.keras.models.load_model(
-                        os.path.join(
-                            Path(self.projectPath.folder).parent,
-                            "foundation_transformer",
-                            str(self.max_nb_spikes),
-                            f"{self.target.lower()}_transformer.keras",
-                        )
+            if not loaded:
+                if os.path.exists(
+                    os.path.join(
+                        Path(self.projectPath.folder).parent,
+                        "foundation_transformer",
+                        str(self.max_nb_spikes),
+                        "transformer.keras",
                     )
-                    weights = loaded_transformer.get_weights()
-                    self.full_transformer.set_weights(weights)
-                    transformer_found = "full"
-                    print(
-                        f"loaded full foundation transformer weights for window size {winMS_max} ms"
-                    )
-                    found_foundation_transformer = True
-                except Exception:
+                ):
                     try:
                         loaded_transformer = tf.keras.models.load_model(
                             os.path.join(
@@ -1803,57 +1824,77 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         self.transformer_only.set_weights(weights)
                         found_foundation_transformer = True
                         transformer_found = "transformer_only"
-                    except Exception as e:
-                        print(
-                            f"Could not load the foundation transformer for window size {winMS_max} ms, error: {e}"
-                        )
+                    except Exception:
+                        try:
+                            loaded_transformer = tf.keras.models.load_model(
+                                os.path.join(
+                                    Path(self.projectPath.folder).parent,
+                                    "foundation_transformer",
+                                    str(self.max_nb_spikes),
+                                    f"{self.target.lower()}_transformer.keras",
+                                )
+                            )
+                            weights = loaded_transformer.get_weights()
+                            self.full_transformer.set_weights(weights)
+                            transformer_found = "full"
+                            print(
+                                f"loaded full foundation transformer weights for window size {winMS_max} ms"
+                            )
+                            found_foundation_transformer = True
+                        except Exception as e:
+                            print(
+                                f"Could not load the foundation transformer for window size {winMS_max} ms, error: {e}"
+                            )
 
-            if any(
-                [
-                    os.path.exists(
-                        os.path.join(
-                            Path(self.projectPath.folder).parent,
-                            "foundation_transformer",
-                            f"spike_net_nCh{num_ch}.weights.pkl",
-                        )
-                    )
-                    for num_ch in self.params.nChannelsPerGroup
-                ]
-            ):
-                for i, spike_net in enumerate(self.spikeNets):
-                    try:
-                        num_channels = self.params.nChannelsPerGroup[i]
-                        with open(
+                if any(
+                    [
+                        os.path.exists(
                             os.path.join(
                                 Path(self.projectPath.folder).parent,
                                 "foundation_transformer",
-                                f"spike_net_nCh{num_channels}.weights.pkl",
-                            ),
-                            "rb",
-                        ) as f:
-                            loaded_weights = pickle.load(f)
-                        spike_net.set_weights(loaded_weights)
-                        print(
-                            f"loaded foundation spike net weights for group {i} with {num_channels} channels"
+                                f"spike_net_nCh{num_ch}.weights.pkl",
+                            )
                         )
-                    except Exception as e:
-                        print(
-                            f"Could not load the foundation spike nets for window size {winMS_max} ms, error: {e}"
-                        )
+                        for num_ch in self.params.nChannelsPerGroup
+                    ]
+                ):
+                    for i, spike_net in enumerate(self.spikeNets):
+                        try:
+                            num_channels = self.params.nChannelsPerGroup[i]
+                            with open(
+                                os.path.join(
+                                    Path(self.projectPath.folder).parent,
+                                    "foundation_transformer",
+                                    f"spike_net_nCh{num_channels}.weights.pkl",
+                                ),
+                                "rb",
+                            ) as f:
+                                loaded_weights = pickle.load(f)
+                            spike_net.set_weights(loaded_weights)
+                            print(
+                                f"loaded foundation spike net weights for group {i} with {num_channels} channels"
+                            )
+                        except Exception as e:
+                            print(
+                                f"Could not load the foundation spike nets for window size {winMS_max} ms, error: {e}"
+                            )
 
             # Create a callback that saves the model's weights
             cp_callback = tf.keras.callbacks.ModelCheckpoint(
                 filepath=checkpointPath[key],
+                monitor="val_pos_2d_loss",
+                save_best_only=True,
                 save_weights_only=True,
+                mode="min",
                 verbose=1,
             )
+
             # Manage learning rates schedule
             if loaded and fine_tune:
-                fine_tune_lr = self.params.learningRates[0] / 30
+                fine_tune_lr = self.params.learningRates[0] / 10
                 print(
                     f"Fine-tuning the model with a lower learning rate, set to {fine_tune_lr}"
                 )
-                self.model.optimizer.learning_rate.assign(fine_tune_lr)
             elif loaded:
                 print(
                     f"Loading the model with the initial learning rate {self.params.learningRates[0]}"
@@ -1861,20 +1902,18 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 self.model.optimizer.learning_rate.assign(self.params.learningRates[0])
 
             if found_foundation_transformer and not loaded:
-                if transformer_found == "full":
-                    print(
-                        "Loaded the full foundation transformer, setting it to non-trainable for fine-tuning."
-                    )
-                    self.full_transformer.trainable = False
-                elif transformer_found == "transformer_only":
-                    print(
-                        "Loaded the transformer-only foundation transformer, setting it to non-trainable for fine-tuning."
-                    )
-                    self.transformer_only.trainable = False
-                else:
-                    print(
-                        "Loaded foundation transformer, but could not determine which one. Keeping it trainable."
-                    )
+                # Fresh run (no cp.weights.h5): only freeze transformer_only, NOT full_transformer,
+                # so the spatial readout head learns from Epoch 1!
+                print(
+                    "Loaded foundation transformer; freezing transformer_only encoder for Phase 1 while keeping readout heads trainable."
+                )
+                self.transformer_only.trainable = False
+                self.transformer_decoder.trainable = True
+                if hasattr(self, "multi_token_head"):
+                    self.multi_token_head.trainable = True
+                for head in self.heads.values():
+                    head.trainable = True
+
                 self.model.compile(
                     optimizer=self.optimizer,
                     loss=self.loss_dict,
@@ -1883,10 +1922,15 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     jit_compile=self.jit_compile,
                 )
 
+            effective_lrs = (
+                [fine_tune_lr] if (loaded and fine_tune) else self.params.learningRates
+            )
             LRScheduler = self.LRScheduler(
-                lrs=self.params.learningRates,
+                lrs=effective_lrs,
                 total_epochs=self.params.nEpochs,
-                warmup_epochs=kwargs.get("warmup_epochs", 6),
+                warmup_epochs=2
+                if (loaded and fine_tune)
+                else kwargs.get("warmup_epochs", 4),
                 min_lr=kwargs.get("min_lr", 1e-6),
             )
             if scheduler == "fixed":
@@ -1907,7 +1951,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 )
 
             # NOTE: In case you need debugging, toggle this profiling line to True
-            is_tbcallback = kwargs.get("tensorboard_callback", True)
+            is_tbcallback = kwargs.get("tensorboard_callback", False) and self.debug
             self.log_dir = None
             if self.debug:
                 print("Debugging mode is ON")
@@ -1927,14 +1971,8 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     ann_config["loaded"] = loaded
 
                     prefix = "LOADED_" if loaded else ""
-                    if is_tbcallback:
-                        # wandb.tensorboard.patch(
-                        #     root_logdir=os.path.join(self.folderResult, "logs")
-                        # )
-                        # tf.profiler.experimental.start(
-                        #     os.path.join(self.folderResult, "logs")
-                        # )
 
+                    if self.debug:
                         from datetime import datetime
 
                         self.log_dir = os.path.join(
@@ -1944,10 +1982,18 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                             key,
                             datetime.now().strftime("%Y%m%d-%H%M%S"),
                         )
+                    if is_tbcallback:
+                        wandb.tensorboard.patch(
+                            root_logdir=os.path.join(self.folderResult, "logs")
+                        )
+                        tf.profiler.experimental.start(
+                            os.path.join(self.folderResult, "logs")
+                        )
+
                         tb_callbacks = tf.keras.callbacks.TensorBoard(
                             log_dir=self.log_dir,
                             histogram_freq=1,
-                            # profile_batch=(10, 500),
+                            profile_batch=(10, 500),
                         )
                         print(f"starting tensorboard at {self.log_dir}")
                     run = wandb.init(
@@ -1955,21 +2001,29 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         project="SoMuchBetter",
                         name=f"{prefix}{os.path.basename(os.path.dirname(self.projectPath.xml))}_{os.path.basename(self.projectPath.experimentPath)}_{key}_{winMS_max}ms",
                         notes=f"{os.path.basename(self.projectPath.experimentPath)}_{key}",
-                        # sync_tensorboard=True,
+                        sync_tensorboard=is_tbcallback,
                         config=ann_config,
                     )
 
                     wandb_callback = WandbMetricsLogger()
+
             if key != "predLoss":
                 if earlyStop:
-                    start_from_epoch = max(self.params.earlyStop_start, 2)
+                    warmup_epochs = kwargs.get("warmup_epochs", 3)
+                    start_from_epoch = max(
+                        self.params.earlyStop_start, warmup_epochs + 2
+                    )
                     print(
                         f"will use early stopping starting from epoch {start_from_epoch}"
                     )
+                    monitor_metric = (
+                        "val_pos_2d_loss" if "pos_2d" in self.loss_dict else "val_loss"
+                    )
                     es_callback = tf.keras.callbacks.EarlyStopping(
-                        monitor="val_loss",
-                        patience=2,
-                        min_delta=0.05,
+                        monitor=monitor_metric,
+                        patience=5,
+                        min_delta=0.002,
+                        mode="min",
                         verbose=1,
                         restore_best_weights=True,
                         start_from_epoch=start_from_epoch,
@@ -1979,26 +2033,51 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         cp_callback,
                         schedule,
                         MemoryUsageCallbackExtended(),
-                        ContrastiveMonitor(),
-                        PlotContrastiveWeightsCallback(
-                            save_dir=self.log_dir if is_tbcallback else None,
-                        ),
-                        WandBErrorMapCallback(
-                            save_dir=self.log_dir if is_tbcallback else None,
-                        ),
                     ]
-                    if add_viz_callback:
-                        callbacks.append(
-                            ContrastiveVisualizer(
-                                viz_x=viz_inputs,
-                                viz_y=viz_linpos,
-                                encoder_model=self.viz_encoder,
-                                params=self.params,
+                    if self.debug:
+                        callbacks += [
+                            WandBErrorMapCallback(
                                 save_dir=self.log_dir if is_tbcallback else None,
-                                trial_idx=best_row_idx,
-                                device=self.deviceName,
                             ),
-                        )
+                        ]
+                        if getattr(self.params, "contrastive_loss", False):
+                            callbacks += [
+                                ContrastiveMonitor(),
+                                PlotContrastiveWeightsCallback(
+                                    save_dir=self.log_dir if is_tbcallback else None,
+                                ),
+                            ]
+                    if self.debug:
+                        if (
+                            getattr(self.params, "contrastive_loss", False)
+                            and add_viz_callback
+                        ):
+                            callbacks.append(
+                                ContrastiveVisualizer(
+                                    viz_x=viz_inputs,
+                                    viz_y=viz_linpos,
+                                    encoder_model=self.viz_encoder,
+                                    params=self.params,
+                                    save_dir=self.log_dir if is_tbcallback else None,
+                                    trial_idx=best_row_idx,
+                                    device=self.deviceName,
+                                ),
+                            )
+                        if getattr(self.params, "use_vq_bottleneck", False):
+                            callbacks.append(
+                                VQReconstructionCallback(
+                                    val_dataset=datasets["test"],
+                                    save_dir=os.path.join(
+                                        self.log_dir, "vq_diagnostics"
+                                    )
+                                    if self.log_dir is not None
+                                    else "vq_diagnostics",
+                                    num_batches=8,
+                                    plot_every_n_epochs=2,
+                                    target_plot_group=0,
+                                    log_to_wandb=True,
+                                )
+                            )
                         callbacks.append(
                             TransformerIdentityAuditCallback(
                                 val_dataset=datasets["test"],
@@ -2016,15 +2095,37 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         cp_callback,
                         schedule,
                         MemoryUsageCallbackExtended(),
-                        ContrastiveMonitor(),
-                        PlotContrastiveWeightsCallback(
-                            save_dir=self.log_dir if is_tbcallback else None,
-                        ),
-                        WandBErrorMapCallback(
-                            save_dir=self.log_dir if is_tbcallback else None,
-                        ),
                     ]
-                    if add_viz_callback:
+                    if self.debug:
+                        callbacks += [
+                            WandBErrorMapCallback(
+                                save_dir=self.log_dir if is_tbcallback else None,
+                            ),
+                        ]
+                        if getattr(self.params, "contrastive_loss", False):
+                            callbacks += [
+                                ContrastiveMonitor(),
+                                PlotContrastiveWeightsCallback(
+                                    save_dir=self.log_dir if is_tbcallback else None,
+                                ),
+                            ]
+
+                        if getattr(self.params, "use_vq_bottleneck", False):
+                            callbacks.append(
+                                VQReconstructionCallback(
+                                    val_dataset=datasets["test"],
+                                    save_dir=os.path.join(
+                                        self.log_dir, "vq_diagnostics"
+                                    )
+                                    if self.log_dir is not None
+                                    else "vq_diagnostics",
+                                    num_batches=8,
+                                    plot_every_n_epochs=2,
+                                    target_plot_group=0,
+                                    log_to_wandb=True,
+                                )
+                            )
+                    if add_viz_callback and self.debug:
                         callbacks.append(
                             ContrastiveVisualizer(
                                 viz_x=viz_inputs,
@@ -2050,7 +2151,8 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
                 if self.params.reduce_lr_on_plateau:
                     reduce_lr_callback = tf.keras.callbacks.ReduceLROnPlateau(
-                        monitor="val_loss",
+                        monitor="val_pos_2d_dist_2d",
+                        mode="min",
                         factor=0.8,
                         patience=10,
                         verbose=1,
@@ -2067,7 +2169,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 if (
                     found_foundation_transformer and not fine_tune
                 ):  # 3. Train for a few "Warmup" epochs
-                    alignment_epochs = kwargs.get("alignment_epochs", 20)
+                    alignment_epochs = kwargs.get("alignment_epochs", 3)
                     print("Starting Phase 1: Training mouse-dependent CNN only...")
 
                     curr_callbacks = [csvLogger[key], schedule]
@@ -2080,19 +2182,31 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         verbose=1,
                     )
 
-                    if self.vq_bottleneck.variational:
-                        curr_callbacks.append(
-                            KLAnnealingCallback(
-                                target_weight=0.0001,
-                                warmup_epochs=5,
+                    if (
+                        hasattr(self.spike_encoder, "vq_layers")
+                        and len(self.spike_encoder.vq_layers) > 0
+                    ):
+                        for g, vq_layer in enumerate(self.spike_encoder.vq_layers):
+                            if vq_layer.variational:
+                                curr_callbacks.append(
+                                    KLAnnealingCallback(
+                                        target_weight=0.0001,
+                                        warmup_epochs=5,
+                                        layer=vq_layer,
+                                    )
+                                )
+                            curr_callbacks.append(
+                                VQVisualizerCallback(
+                                    log_dir=(
+                                        os.path.join(self.log_dir, f"vq_{g}")
+                                        if self.log_dir is not None
+                                        else f"vq_{g}"
+                                    )
+                                    if is_tbcallback
+                                    else None,
+                                    layer=vq_layer,
+                                )
                             )
-                        )
-
-                    curr_callbacks.append(
-                        VQVisualizerCallback(
-                            log_dir=self.log_dir if is_tbcallback else None,
-                        )
-                    )
 
                     curr_callbacks.append(curr_es_callback)
                     self.model.fit(
@@ -2114,7 +2228,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         )
                         self.transformer_only.trainable = True
 
-                    fine_tune_lr = self.params.learningRates[0] / 100
+                    fine_tune_lr = self.params.learningRates[0] / 2
                     self.model.compile(
                         optimizer=tf.keras.optimizers.Adam(learning_rate=fine_tune_lr),
                         loss=self.loss_dict,
@@ -2130,12 +2244,18 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         ).schedule_cosine_warmup(epoch - alignment_epochs, lr)
                     )
                     if earlyStop:
+                        monitor_metric = (
+                            "val_pos_2d_loss"
+                            if "pos_2d" in self.loss_dict
+                            else "val_loss"
+                        )
                         es_callback = tf.keras.callbacks.EarlyStopping(
-                            monitor="val_loss",
-                            patience=5,
+                            monitor=monitor_metric,
+                            patience=8,
                             min_delta=0.001,
+                            mode="min",
                             restore_best_weights=True,
-                            start_from_epoch=alignment_epochs + 6,
+                            start_from_epoch=alignment_epochs + 15,
                         )
                         callbacks.append(es_callback)
 
@@ -2173,23 +2293,93 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     )
 
                 else:
-                    if self.vq_bottleneck.variational:
-                        callbacks.append(
-                            KLAnnealingCallback(
-                                target_weight=0.0001,
-                                warmup_epochs=5,
-                            )
+                    # runs only if loaded = True & fine_tune = True, or loaded = False & found_foundation_transformer = False
+                    if loaded and fine_tune:
+                        head_warmup_epochs = kwargs.get("head_warmup_epochs", 4)
+                        print(
+                            f"Stage A ({head_warmup_epochs} epochs): Training spatial/HD readout heads with CNN & Transformer frozen..."
+                        )
+                        for s_net in self.spikeNets:
+                            s_net.trainable = False
+                        self.spike_encoder.trainable = False
+                        self.transformer_only.trainable = False
+                        self.transformer_decoder.trainable = True
+                        if hasattr(self, "multi_token_head"):
+                            self.multi_token_head.trainable = True
+                        for head in self.heads.values():
+                            head.trainable = True
+
+                        self.model.compile(
+                            optimizer=tf.keras.optimizers.AdamW(
+                                learning_rate=self.params.learningRates[0],
+                                weight_decay=getattr(self.params, "weight_decay", 1e-4),
+                                clipnorm=getattr(self.params, "clipnorm", 1.0),
+                            ),
+                            loss=self.loss_dict,
+                            loss_weights=self.loss_weights,
+                            metrics=self.metrics_dict,
+                            jit_compile=self.jit_compile,
+                        )
+                        self.model.fit(
+                            datasets["train"],
+                            epochs=head_warmup_epochs,
+                            validation_data=datasets["test"],
+                            steps_per_epoch=int(steps_per_epoch),
+                            callbacks=[csvLogger[key]],
                         )
 
-                    callbacks.append(
-                        VQVisualizerCallback(
-                            log_dir=self.log_dir if is_tbcallback else None,
+                        # Stage B: Unfreeze EVERYTHING (CNNs + Transformer + Heads) and fine-tune end-to-end
+                        print(
+                            f"Stage B: Unfreezing full model (including Transformer) at LR={fine_tune_lr}..."
                         )
-                    )
+                        for s_net in self.spikeNets:
+                            s_net.trainable = True
+                        self.spike_encoder.trainable = True
+                        self.transformer_only.trainable = True
+                        self.full_transformer.trainable = True
+
+                        self.model.compile(
+                            optimizer=tf.keras.optimizers.AdamW(
+                                learning_rate=fine_tune_lr,
+                                weight_decay=getattr(self.params, "weight_decay", 1e-4),
+                                clipnorm=getattr(self.params, "clipnorm", 1.0),
+                            ),
+                            loss=self.loss_dict,
+                            loss_weights=self.loss_weights,
+                            metrics=self.metrics_dict,
+                            jit_compile=self.jit_compile,
+                        )
+                    if (
+                        hasattr(self.spike_encoder, "vq_layers")
+                        and len(self.spike_encoder.vq_layers) > 0
+                    ):
+                        for g, vq_layer in enumerate(self.spike_encoder.vq_layers):
+                            if vq_layer.variational:
+                                callbacks.append(
+                                    KLAnnealingCallback(
+                                        target_weight=0.0001,
+                                        warmup_epochs=5,
+                                        layer=vq_layer,
+                                    )
+                                )
+
+                            callbacks.append(
+                                VQVisualizerCallback(
+                                    log_dir=(
+                                        os.path.join(self.log_dir, f"vq_{g}")
+                                        if self.log_dir is not None
+                                        else f"vq_{g}"
+                                    )
+                                    if is_tbcallback
+                                    else None,
+                                    layer=vq_layer,
+                                )
+                            )
                     if earlyStop:
                         callbacks.append(
                             es_callback
                         )  # if not using foundation transformer, we can start early stopping from the beginning
+
                     hist = self.model.fit(
                         datasets["train"],
                         epochs=self.params.nEpochs,
@@ -2208,7 +2398,9 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     valLosses = np.transpose(
                         np.stack(
                             [
-                                hist.history["val_loss"],  # tf_op_layer_lossOfManifold
+                                hist.history[
+                                    "val_pos_2d_dist_2d"
+                                ],  # tf_op_layer_lossOfManifold
                             ]
                         )
                     )
@@ -2312,44 +2504,48 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 f"--- Found target master baseline. Interpolating weights with alpha={alpha} ---"
             )
 
-            # Load historical master without compiling to safely extract weights
             historical_model = tf.keras.models.load_model(
                 target_master_path, compile=False
             )
             historical_weights = historical_model.get_weights()
 
-            # Perform linear interpolation layer by layer across the full architecture
-            interpolated_weights = []
-            for h_w, c_w in zip(historical_weights, current_weights):
-                interp_w = alpha * h_w + (1.0 - alpha) * c_w
-                interpolated_weights.append(interp_w)
+            interpolated_weights = [
+                alpha * h_w + (1.0 - alpha) * c_w
+                for h_w, c_w in zip(historical_weights, current_weights)
+            ]
 
             # 2. Update the live full_transformer with the interpolated weights
             self.full_transformer.set_weights(interpolated_weights)
 
-            # 3. Safely update the standalone transformer_only view layer-by-layer
-            # Mapping individual leaf layers avoids container weight-count discrepancies
+            # 3. Synchronize the standalone transformer_only view layer-by-layer
             print("--- Synchronizing transformer_only leaf layers by name... ---")
             layers_updated = 0
 
-            # We iterate through the sub-layers of transformer_only
             for sub_layer in self.transformer_only.layers:
-                # If the sub_layer itself contains nested layers (like an encoder block)
                 if hasattr(sub_layer, "layers"):
                     for nested_layer in sub_layer.layers:
+                        layer_name = nested_layer.name
                         try:
-                            source_layer = self.full_transformer.get_layer(
-                                nested_layer.name
-                            )
+                            source_layer = self.full_transformer.get_layer(layer_name)
+                        except ValueError:
+                            try:
+                                source_layer = self.full_transformer.get_layer(
+                                    "transformer_encoder"
+                                ).get_layer(layer_name)
+                            except ValueError:
+                                warnings.warn(
+                                    f"Could not synchronize nested layer {layer_name}. Skipping."
+                                )
+                                continue
+                        if source_layer.get_weights():
                             nested_layer.set_weights(source_layer.get_weights())
                             layers_updated += 1
-                        except (ValueError, AttributeError):
-                            continue
                 else:
                     try:
                         source_layer = self.full_transformer.get_layer(sub_layer.name)
-                        sub_layer.set_weights(source_layer.get_weights())
-                        layers_updated += 1
+                        if source_layer.get_weights():
+                            sub_layer.set_weights(source_layer.get_weights())
+                            layers_updated += 1
                     except (ValueError, AttributeError):
                         continue
 
@@ -2935,7 +3131,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             # Apply filters
             dataset = ndataset.filter(filter_op)
 
-            if not is_sleep:
+            if not is_sleep and not inference_mode:
                 dataset = dataset.filter(filter_nan_pos)
 
             # --- NEW FUSED MAP 2: DENSIFY BEFORE OVERSAMPLING ---
@@ -2973,49 +3169,6 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 if "lin" in self.target.lower():
                     dataset = dataset.map(nnUtils.import_true_pos(pos_array))
 
-            # =================================================================
-            # NEW: RANDOMIZED SEQUENCE PADDING (AFTER OVERSAMPLING)
-            # =================================================================
-            @tf.function
-            def apply_random_sequence_shift(vals):
-                vals = dict(vals)
-
-                # 1. Find valid spikes to calculate max possible shift
-                # groups is padded with -1.
-                valid_mask = tf.math.not_equal(vals["groups"], -1)
-                actual_spikes = tf.reduce_sum(tf.cast(valid_mask, tf.int32))
-                max_spikes = tf.shape(vals["groups"])[0]
-
-                max_shift = tf.maximum(0, max_spikes - actual_spikes)
-
-                # 2. Pick a random shift offset
-                # tf.random.uniform is exclusive on maxval, so add 1
-                shift_offset = tf.random.uniform(
-                    [], minval=0, maxval=max_shift + 1, dtype=tf.int32
-                )
-
-                # 3. Roll sequence-dependent metadata
-                # Rolling pushes the -1 padding from the end to the front.
-                # safe_mask_creation naturally ignores -1 wherever it is!
-                seq_keys = ["groups", "indexInDat"] + [
-                    k for k in vals.keys() if k.startswith("indices")
-                ]
-
-                for k in seq_keys:
-                    vals[k] = tf.roll(vals[k], shift=shift_offset, axis=0)
-
-                return vals
-
-            # Only randomize during training!
-            if (
-                key == "train"
-                and kwargs.get("randomize_padding", True)
-                and not inference_mode
-            ):
-                print(f"randomizing sequence padding for {key} dataset")
-                dataset = dataset.map(apply_random_sequence_shift, num_parallel_calls=4)
-            # =================================================================
-
             # --- NEW FUSED MAP 3: STANDARDIZE ---
             @tf.function
             @tf.autograph.experimental.do_not_convert
@@ -3026,11 +3179,32 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     params=self.params,
                 )
 
-            if normalize_in_pipeline and self.normalization_stats is not None:
-                print(
-                    f"Normalizing the {key} dataset in the pipeline with pre-computed stats"
-                )
-                dataset = dataset.map(map_standardize, num_parallel_calls=4)
+            if normalize_in_pipeline:
+                if self.normalization_stats is not None:
+                    print(
+                        f"Normalizing the {key} dataset in the pipeline with pre-computed stats"
+                    )
+                    dataset = dataset.map(map_standardize, num_parallel_calls=4)
+                else:
+                    try:
+                        norm_filename = os.path.join(
+                            self.folderResult,
+                            str(windowSizeMS),
+                            "normalization_stats.pkl",
+                        )
+                        with open(norm_filename, "rb") as f:
+                            self.normalization_stats = pickle.load(f)
+                        print(
+                            f"Normalizing the {key} dataset in the pipeline with pre-computed stats"
+                        )
+                        dataset = dataset.map(map_standardize, num_parallel_calls=4)
+                    except Exception as e:
+                        print(
+                            f"Could not load normalization stats from {norm_filename}: {e}"
+                        )
+                        raise ValueError(
+                            "Normalization stats are not computed. Please compute them before enabling normalization in the pipeline."
+                        )
 
             dataset = dataset.prefetch(tf.data.AUTOTUNE)
 
@@ -3046,7 +3220,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 is_aug_active
                 and self.params.OversamplingResampling
                 and kwargs.get("oversampling_resampling", True)
-                and kwargs.get("augment_only_oversampled", True)
+                and kwargs.get("augment_only_oversampled", False)
                 and key == "train"
                 and not inference_mode
             )
@@ -3098,7 +3272,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     dataset.unbatch()
                 )  # Flatten the dataset back to individual examples after augmentation
                 dataset = dataset.shuffle(
-                    500
+                    15000, reshuffle_each_iteration=True
                 )  # reshuffle such that oversampled augmented examples are mixed with original examples
             elif is_aug_active:
                 optimized_fn = self.create_optimized_parse_function(
@@ -3682,7 +3856,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
     def test(self, behaviorData, **kwargs):
         """
-        Test the model on a given behaviorData.
+        Test the model on a given behaviorData in a single pass.
 
         Args
         ----------
@@ -3710,7 +3884,6 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             Template for the data, by default None.
 
         """
-
         # Unpack kwargs
         l_function = kwargs.get("l_function", [])
         windowSizeMS = kwargs.pop("windowSizeMS", 36)
@@ -3726,204 +3899,88 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         T_scaling = kwargs.get("T_scaling", None)
         strideFactor = kwargs.get("strideFactor", 1)
         extract_spikes_counts = kwargs.get("extract_spikes_counts", False)
+        shuffle = kwargs.pop("shuffle", False)
+        batch_size = kwargs.pop("batch_size", 32)
 
-        # TODO: change speed filter with custom speed
-        # Create the folder
-        os.makedirs(os.path.join(self.folderResult, str(windowSizeMS)), exist_ok=True)
-
-        if isinstance(windowSizeMS, list) and len(windowSizeMS) > 1:
-            print("Multiple window sizes provided:", windowSizeMS)
-            winMS_max = max(windowSizeMS)
-        elif isinstance(windowSizeMS, list) and len(windowSizeMS) == 1:
-            winMS_max = max(windowSizeMS)
+        # Enforce single window size for testing
+        if isinstance(windowSizeMS, list):
+            if len(windowSizeMS) > 1:
+                raise ValueError(
+                    f"Interleaved datasets are not supported for testing. "
+                    f"Pass a single window size instead of {windowSizeMS}."
+                )
+            winMS = int(windowSizeMS[0])
+        elif isinstance(windowSizeMS, (int, np.integer)):
+            winMS = int(windowSizeMS)
         else:
-            winMS_max = windowSizeMS
+            raise ValueError(
+                f"windowSizeMS must be an int or 1-element list, got {type(windowSizeMS)}"
+            )
 
-        if not isinstance(windowSizeMS, int):
-            winMS_max = int(winMS_max)
+        os.makedirs(os.path.join(self.folderResult, str(winMS)), exist_ok=True)
 
-        # Loading the weights
+        # Load weights
         if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
             self.model.load_weights(
-                os.path.join(
-                    self.folderModels, str(winMS_max), "savedModels", "predLoss"
-                ),
+                os.path.join(self.folderModels, str(winMS), "savedModels", "predLoss")
             )
             print("Loading the weights of the predLoss trained network")
         else:
-            try:
-                try:
-                    self.model = tf.keras.models.load_model(
-                        os.path.join(
-                            self.folderModels,
-                            str(winMS_max),
-                            "savedModels",
-                            "full_model.keras",
-                        ),
-                    )
-                    print("Loading directly the keras model from full_model.keras")
-                except Exception as e:
-                    print(f"could not load keras model due to {e}. Trying with weights")
-                    self.model.load_weights(
-                        os.path.join(
-                            self.folderModels,
-                            str(winMS_max),
-                            "savedModels",
-                            "full_cp.weights.h5",
-                        ),
-                        skip_mismatch=True,
-                    )
-                    print("Loading the weights of the full trained network")
-            except FileNotFoundError:
-                print("loading from savedModels failed, trying full checkpoint ")
+            loaded = self.try_load_model(
+                winMS=winMS,
+                model_path=os.path.join(
+                    self.folderModels, str(winMS), "savedModels", "full_cp.weights.h5"
+                ),
+                isPredLoss=False,
+            )
+            if not loaded:
+                print("Loading from savedModels failed, trying full checkpoint...")
                 self.model.load_weights(
-                    os.path.join(
-                        self.folderModels,
-                        str(winMS_max),
-                        "full",
-                        "cp.weights.h5",
-                    ),
-                )
-                print(
-                    "Loading the weights of the full trained network from full checkpoint"
+                    os.path.join(self.folderModels, str(winMS), "full", "cp.weights.h5")
                 )
 
-        # Manage the behavior
+        # Speed & epoch masks
         if speedValue is None:
             speedMask = behaviorData["Times"]["speedFilter"]
         else:
-            speed = behaviorData["Speed"]
-            speedMask = speedValue > speed
+            speedMask = speedValue > behaviorData["Speed"]
+
         if speedMask.shape[0] != behaviorData["Times"]["speedFilter"].shape[0]:
             warnings.warn("The speed mask must be the same length as the speed filter")
-        # Manage epoch mask
+
         epochMask = get_epochs_mask(
             behaviorData=behaviorData, useTrain=useTrain, useTest=useTest
         )
-        if useSpeedFilter:
-            totMask = speedMask * epochMask
-        else:
-            totMask = epochMask
+        totMask = (speedMask * epochMask) if useSpeedFilter else epochMask
 
         if speedMask.shape[0] != totMask.shape[0]:
-            warnings.warn(
-                f"""The speed mask must be the same length as the speed filter?
-                Trying to fix it with a new speed filter
-                for sessions {phase} Relaunch the test function after.
-                """
-            )
             from importData import rawdata_parser
 
             rawdata_parser.speed_filter(
                 self.projectPath.folder, phase=phase, template=template, overWrite=True
             )
             raise ValueError(
-                """The speed mask must be the same length as the speed filter.
-                """
+                "Speed mask length mismatch. Re-generated speed filter; relaunch test()."
             )
 
-        # Load the and imfer dataset
-        ## Get datasets
-        if strideFactor > 1:
-            filename = f"dataset_stride{str(winMS_max)}_factor{str(strideFactor)}.tfrec"
-        else:
-            filename = f"dataset_stride{str(winMS_max)}.tfrec"
-
-        if isinstance(windowSizeMS, int) or len(windowSizeMS) == 1:
-            datasets, counts = self._dataset_loading_pipeline(
-                filename,
-                winMS_max,
-                behaviorData,
-                totMask,
-                inference_mode=True,
-                onTheFlyCorrection=onTheFlyCorrection,
-                shuffle=kwargs.pop("shuffle", False),
-                speedMask=speedMask,
-                batch_size=kwargs.pop(
-                    "batch_size", 32
-                ),  # NOTE: smaller batch size because of drop_remainder
-                **kwargs,
-            )
-
-        elif isinstance(windowSizeMS, list):
-
-            def get_interleaved_dataset(
-                window_sizes: list,
-                weights: Optional[list] = None,
-                **kwargs,
-            ):
-                sub_datasets_test = []
-                sub_counts = []
-                print(
-                    "Loading and preparing interleaved datasets for window sizes:",
-                    window_sizes,
-                )
-                ## Get datasets
-                for ws in window_sizes:
-                    # TODO: create helper function to generate the filename based on window size and stride factor, to avoid code duplication ?
-                    tmp_stride_factor = strideFactor
-                    windowStride = round(ws / 1000 / tmp_stride_factor, 4)
-                    if windowStride < 0.036:
-                        windowStride = 0.036
-                        if ws / 1000 == 0.036:
-                            # this way we dont have to recreate them.
-                            tmp_stride_factor = 1
-
-                    print(
-                        f"Processing window size {ws} ms with stride factor {tmp_stride_factor}..."
-                    )
-                    if tmp_stride_factor > 1:
-                        filename = f"dataset_stride{str(ws)}_factor{str(tmp_stride_factor)}.tfrec"
-                    else:
-                        filename = f"dataset_stride{str(ws)}.tfrec"
-
-                    # Call your existing pipeline for each window size
-                    # Note: Ensure you disable .repeat() and .batch() inside the pipeline
-                    # so you can interleave individual examples first.
-                    ds, counts = self._dataset_loading_pipeline(
-                        filename,
-                        ws,
-                        behaviorData,
-                        totMask,
-                        inference_mode=True,
-                        onTheFlyCorrection=onTheFlyCorrection,
-                        shuffle=kwargs.pop("shuffle", False),
-                        speedMask=speedMask,
-                        batch_size=kwargs.pop(
-                            "batch_size", 32
-                        ),  # INFO: smaller batch size because of drop_remainder
-                        is_interleaving_subdataset=True,
-                        **kwargs,
-                    )
-                    if "test" in ds:
-                        sub_datasets_test.append(ds["test"])
-                    sub_counts.append(counts)
-
-                # Interleave them
-                interleaved_ds_test = tf.data.Dataset.sample_from_datasets(
-                    sub_datasets_test, weights=weights, stop_on_empty_dataset=True
-                )
-
-                batch_size = kwargs.get("batch_size", self.params.batch_size)
-
-                interleaved_ds_test = interleaved_ds_test.batch(
-                    batch_size, drop_remainder=True
-                ).prefetch(4)
-
-                interleaved_ds = {
-                    "test": interleaved_ds_test,
-                }
-
-                return interleaved_ds, sub_counts
-
-            datasets, subcounts = get_interleaved_dataset(windowSizeMS, **kwargs)
-            counts = subcounts[windowSizeMS.index(max(windowSizeMS))]
-        else:
-            raise ValueError(
-                "windowSizeMS must be either an int or a list of ints. Got {} of type: {}".format(
-                    windowSizeMS, type(windowSizeMS)
-                )
-            )
+        # Load single-window dataset
+        filename = (
+            f"dataset_stride{winMS}_factor{strideFactor}.tfrec"
+            if strideFactor > 1
+            else f"dataset_stride{winMS}.tfrec"
+        )
+        datasets, counts = self._dataset_loading_pipeline(
+            filename,
+            winMS,
+            behaviorData,
+            totMask,
+            inference_mode=True,
+            onTheFlyCorrection=onTheFlyCorrection,
+            shuffle=shuffle,
+            speedMask=speedMask,
+            batch_size=batch_size,
+            **kwargs,
+        )
 
         if kwargs.get("return_datasets", False):
             return datasets, counts
@@ -3935,56 +3992,224 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             assert not useSpeedFilter, (
                 "Cannot use speed filter when saving parsed TFRecord"
             )
-            # save final speedMask
             pos_index = np.arange(len(behaviorData["Positions"]))
-            # final speedMask is an 2D array with shape (N,2) where N is the number of timepoints
-            final_speedMask = np.zeros((len(pos_index), 2), dtype=np.float32)
-            final_speedMask[:, 0] = pos_index
-            final_speedMask[:, 1] = speedMask
+            final_speedMask = np.column_stack([pos_index, speedMask]).astype(np.float32)
             np.save(f"{save_parsed_tfrec}_speedMask_{phase}.npy", final_speedMask)
-
             return
 
-        # 1. Run model prediction
-        print(f"Inferring values for {phase} dataset...")
-        # dataset yields (inputs, targets)
-        preds_dict_lists = {key: [] for key in self.model.output_names}
+        # ---------------------------------------------------------------------
+        # 1. OOM-SAFE SINGLE-PASS INFERENCE + METADATA EXTRACTION
+        # ---------------------------------------------------------------------
+        import gc
 
-        for inputs, _ in tqdm(dataset, desc="Predicting"):
-            batch_preds = self.model(inputs, training=False)
-
-            for key in self.model.output_names:
-                preds_dict_lists[key].append(batch_preds[key].numpy())
-
-        preds_dict = {}
-        for key in preds_dict_lists:
-            preds_dict[key] = np.concatenate(preds_dict_lists[key], axis=0)
-        # Model returns a dictionary of outputs {"heatmap": ..., "others": ..., "latent_contrastive": ...}
-
-        if "latent_output_pooled" not in preds_dict:
-            latent_output = self._predict_latent_output(dataset, verbose=1)
-            if latent_output is not None:
-                preds_dict["latent_output_pooled"] = latent_output
-
-        full_pos_loss = (
-            None  # Position loss is not explicitly returned by the model anymore
+        print(
+            f"Inferring & extracting metadata for {phase} dataset (OOM-safe single pass)..."
         )
 
-        (
-            full_feature_true,
-            full_times,
-            full_times_behavior,
-            full_pos_index,
-            windowmaskSpeed,
-            dict_spike_counts,
-            list_index_in_dat,
-        ) = self._extract_metadata_from_dataset(
-            dataset, speedMask, extract_spikes_counts=extract_spikes_counts
+        # Only retain model outputs needed for decoding (drop massive spike_reconstruction / latents)
+        keep_heavy_outputs = kwargs.get("keep_heavy_outputs", False)
+        ignored_prefixes = ("spike_recon", "latent_")
+        active_output_names = [
+            name
+            for name in self.model.output_names
+            if keep_heavy_outputs or not name.startswith(ignored_prefixes)
+        ]
+
+        @tf.function(reduce_retracing=True)
+        def _infer_step(batch_inputs):
+            raw_out = self.model(batch_inputs, training=False)
+            if isinstance(raw_out, dict):
+                return {
+                    k: tf.cast(raw_out[k], tf.float32)
+                    for k in active_output_names
+                    if k in raw_out
+                }
+            # Fallback if model returns a list/tuple aligned with self.model.output_names
+            out_map = dict(zip(self.model.output_names, raw_out))
+            return {
+                k: tf.cast(out_map[k], tf.float32)
+                for k in active_output_names
+                if k in out_map
+            }
+
+        max_idx = max(
+            spec["slice"][1]
+            for name, spec in self.target_structure.items()
+            if name != "latent_contrastive"
         )
 
-        # -------------------------------------------------------------------------
-        # 3. CONSOLIDATED POST-PROCESSING
-        # -------------------------------------------------------------------------
+        # Pre-allocate arrays if total sample count is known (avoids 2x memory spike on concatenate)
+        total_expected = None
+        if isinstance(counts, dict) and counts.get("test") is not None:
+            total_expected = int(counts["test"])
+
+        preds_buffers = {}
+        full_feature_true = (
+            np.empty((total_expected, max_idx), dtype=np.float32)
+            if total_expected is not None
+            else None
+        )
+        full_times = (
+            np.empty(total_expected, dtype=np.float64)
+            if total_expected is not None
+            else None
+        )
+        full_times_behavior = (
+            np.empty(total_expected, dtype=np.float64)
+            if total_expected is not None
+            else None
+        )
+        full_pos_index = (
+            np.empty(total_expected, dtype=np.int64)
+            if total_expected is not None
+            else None
+        )
+        full_speed_filter = None
+        full_index_in_dat = None
+        dict_spike_counts = {
+            f"group{g}_spikes_count": [] for g in range(self.params.nGroups)
+        }
+
+        # Fallback lists if total_expected is unknown or exceeds pre-allocated size
+        fallback_mode = total_expected is None
+        preds_dict_lists = {key: [] for key in active_output_names}
+        list_pos, list_times, list_times_behavior = [], [], []
+        list_pos_index, list_speed_filter, list_index_in_dat = [], [], []
+
+        cursor = 0
+        for inputs, targets in tqdm(dataset, desc="Predicting + Metadata"):
+            batch_preds = _infer_step(inputs)
+
+            # Ground truth reconstruction
+            b_size = int(next(iter(targets.values())).shape[0])
+            batch_y_true = np.zeros((b_size, max_idx), dtype=np.float32)
+            for name, spec in self.target_structure.items():
+                if name == "latent_contrastive" or name not in targets:
+                    continue
+                start, end = spec["slice"]
+                val = targets[name].numpy()
+                if val.ndim == 3:  # Multi-token (Batch, K, Dim) -> center token
+                    val = val[:, val.shape[1] // 2, :]
+                batch_y_true[:, start:end] = val
+
+            t_np = inputs["time"].numpy().reshape(-1)
+            tb_np = inputs["time_behavior"].numpy().reshape(-1)
+            pi_np = inputs["pos_index"].numpy().reshape(-1)
+            sf_np = (
+                inputs["speedFilter"].numpy().reshape(-1)
+                if "speedFilter" in inputs
+                else None
+            )
+            idx_dat_np = (
+                inputs["indexInDat"].numpy()
+                if (extract_spikes_counts and "indexInDat" in inputs)
+                else None
+            )
+
+            # Switch to fallback if dataset yields more samples than `counts["test"]`
+            if not fallback_mode and (cursor + b_size > total_expected):
+                fallback_mode = True
+                for k, buf in preds_buffers.items():
+                    preds_dict_lists[k] = [buf[:cursor]]
+                list_pos = [full_feature_true[:cursor]]
+                list_times = [full_times[:cursor]]
+                list_times_behavior = [full_times_behavior[:cursor]]
+                list_pos_index = [full_pos_index[:cursor]]
+                if full_speed_filter is not None:
+                    list_speed_filter = [full_speed_filter[:cursor]]
+                if full_index_in_dat is not None:
+                    list_index_in_dat = [full_index_in_dat[:cursor]]
+                preds_buffers.clear()
+                full_feature_true = full_times = full_times_behavior = (
+                    full_pos_index
+                ) = None
+                full_speed_filter = full_index_in_dat = None
+
+            if not fallback_mode:
+                end_cursor = cursor + b_size
+                for key in active_output_names:
+                    arr = batch_preds[key].numpy()
+                    if key not in preds_buffers:
+                        preds_buffers[key] = np.empty(
+                            (total_expected, *arr.shape[1:]), dtype=arr.dtype
+                        )
+                    preds_buffers[key][cursor:end_cursor] = arr
+
+                full_feature_true[cursor:end_cursor] = batch_y_true
+                full_times[cursor:end_cursor] = t_np
+                full_times_behavior[cursor:end_cursor] = tb_np
+                full_pos_index[cursor:end_cursor] = pi_np
+
+                if sf_np is not None:
+                    if full_speed_filter is None:
+                        full_speed_filter = np.empty(total_expected, dtype=sf_np.dtype)
+                    full_speed_filter[cursor:end_cursor] = sf_np
+
+                if idx_dat_np is not None:
+                    if full_index_in_dat is None:
+                        full_index_in_dat = np.empty(
+                            (total_expected, *idx_dat_np.shape[1:]),
+                            dtype=idx_dat_np.dtype,
+                        )
+                    full_index_in_dat[cursor:end_cursor] = idx_dat_np
+
+                cursor = end_cursor
+            else:
+                for key in active_output_names:
+                    preds_dict_lists[key].append(batch_preds[key].numpy())
+                list_pos.append(batch_y_true)
+                list_times.append(t_np)
+                list_times_behavior.append(tb_np)
+                list_pos_index.append(pi_np)
+                if sf_np is not None:
+                    list_speed_filter.append(sf_np)
+                if idx_dat_np is not None:
+                    list_index_in_dat.append(idx_dat_np)
+
+            if extract_spikes_counts:
+                for g in range(self.params.nGroups):
+                    key = f"group{g}_spikes_count"
+                    if key in inputs:
+                        dict_spike_counts[key].append(inputs[key].numpy())
+
+        # Finalize arrays (slice pre-allocated buffers to exact `cursor` count)
+        if not fallback_mode:
+            preds_dict = {k: buf[:cursor] for k, buf in preds_buffers.items()}
+            full_feature_true = full_feature_true[:cursor]
+            full_times = full_times[:cursor]
+            full_times_behavior = full_times_behavior[:cursor]
+            full_pos_index = full_pos_index[:cursor]
+            if full_speed_filter is not None:
+                windowmaskSpeed = full_speed_filter[:cursor]
+            elif speedMask is not None:
+                windowmaskSpeed = speedMask[full_pos_index]
+            else:
+                windowmaskSpeed = np.ones_like(full_pos_index, dtype=bool)
+            if full_index_in_dat is not None:
+                list_index_in_dat = [full_index_in_dat[:cursor]]
+        else:
+            preds_dict = {
+                k: np.concatenate(v, axis=0) for k, v in preds_dict_lists.items() if v
+            }
+            full_feature_true = np.concatenate(list_pos, axis=0)
+            full_times = np.concatenate(list_times, axis=0).flatten()
+            full_times_behavior = np.concatenate(list_times_behavior, axis=0).flatten()
+            full_pos_index = np.concatenate(list_pos_index, axis=0).flatten()
+            if len(list_speed_filter) > 0:
+                windowmaskSpeed = np.concatenate(list_speed_filter, axis=0).flatten()
+            elif speedMask is not None:
+                windowmaskSpeed = speedMask[full_pos_index]
+            else:
+                windowmaskSpeed = np.ones_like(full_pos_index, dtype=bool)
+            preds_dict_lists.clear()
+            list_pos.clear()
+            list_times.clear()
+            list_times_behavior.clear()
+            list_pos_index.clear()
+            list_speed_filter.clear()
+
+        gc.collect()
+
         decoded_results = self.decode_predictions(
             preds=preds_dict,
             y_true=full_feature_true,
@@ -3993,100 +4218,55 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             l_function=l_function,
         )
 
-        # If we were just fitting temperature, return the scaling factor
         if fit_temperature:
             return decoded_results
 
-        # Ensure Feature True shape is correct
         featureTrue = np.reshape(
             full_feature_true, [decoded_results["featurePred"].shape[0], -1]
         )
-
-        # -------------------------------------------------------------------------
-        # PACKAGING OUTPUTS
-        # -------------------------------------------------------------------------
 
         testOutput = {
             "featureTrue": featureTrue,
             "times": full_times,
             "times_behavior": full_times_behavior,
-            "posLoss": full_pos_loss,
+            "posLoss": None,
             "posIndex": full_pos_index,
             "speedMask": windowmaskSpeed,
         }
         for name, spec in decoded_results.items():
-            if name not in testOutput:
-                testOutput[name] = spec
+            testOutput[name] = spec
 
-        # Merge other metrics from decoding
-        for k in [
-            "projPred",
-            "projTruePos",
-            "linearPred",
-            "linearTrue",
-            "logits_hw",
-            "var_total",
-            "Hn",
-            "maxp",
-            "T_scaling",
-        ]:
-            if k in decoded_results.keys():
-                testOutput[k] = decoded_results[k]
-
-        # -------------------------------------------------------------------------
-        # CSV GENERATION (Spike Counts)
-        # -------------------------------------------------------------------------
-
+        # ---------------------------------------------------------------------
+        # 3. OPTIONAL CSV, METRICS & SAVE
+        # ---------------------------------------------------------------------
         if extract_spikes_counts:
             csv_path = os.path.join(
-                self.folderResult, str(winMS_max), f"spikes_count_{phase}.csv"
+                self.folderResult, str(winMS), f"spikes_count_{phase}.csv"
             )
-
             if not os.path.exists(csv_path) and not useSpeedFilter:
-                print("Processing spike counts for CSV...")
-
-                # Concatenate the raw indices
-                full_index_raw = [
-                    row.tolist() for batch in list_index_in_dat for row in batch
-                ]
-
-                # Construct DataFrame directly from the arrays (Much faster than row-loop)
                 data_dict = {
                     "posIndex": full_pos_index,
-                    # Convert list of arrays/lists to string or keep as object for indexInDat
-                    "indexInDat": full_index_raw,
+                    "indexInDat": [
+                        row.tolist() for batch in list_index_in_dat for row in batch
+                    ],
                 }
-
-                # Add group counts
                 for g in range(self.params.nGroups):
                     key = f"group{g}_spikes_count"
                     if len(dict_spike_counts[key]) > 0:
                         data_dict[key] = np.concatenate(
                             dict_spike_counts[key], axis=0
                         ).astype(int)
+                pd.DataFrame(data_dict).to_csv(csv_path, index=False)
 
-                df = pd.DataFrame(data_dict)
-
-                print(f"Saving CSV to {csv_path}")
-                df.to_csv(csv_path, index=False)
-
-        # -------------------------------------------------------------------------
-        # ADDITIONAL METRICS & VISUALIZATIONS
-        # -------------------------------------------------------------------------
         self._compute_metrics_and_plots(
             featurePred=decoded_results["featurePred"],
             featureTrue=featureTrue,
             phase=phase,
-            windowSizeMS=winMS_max,
+            windowSizeMS=winMS,
             testOutput=testOutput,
             sleep=False,
         )
-
-        # -------------------------------------------------------------------------
-        # SAVE RESULTS
-        # -------------------------------------------------------------------------
-        self.saveResults(testOutput, folderName=winMS_max, phase=phase)
-
+        self.saveResults(testOutput, folderName=winMS, phase=phase)
         return testOutput
 
     def _extract_metadata_from_dataset(
@@ -4187,15 +4367,15 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         # 2D Position Metrics
         if "pos" in target:
             # MSE on 2D positions
-            dist_sq = np.sum((featurePred[:, :2] - featureTrue[:, :2]) ** 2, axis=1)
-            metrics["mse_2d"] = np.mean(dist_sq)
+            dist_sq = np.nansum((featurePred[:, :2] - featureTrue[:, :2]) ** 2, axis=1)
+            metrics["mse_2d"] = np.nanmean(dist_sq)
             metrics["rmse_2d"] = np.sqrt(metrics["mse_2d"])
-            metrics["max_error"] = np.max(np.sqrt(dist_sq))
+            metrics["max_error"] = np.nanmax(np.sqrt(dist_sq))
             testOutput["residuals"] = featurePred - featureTrue
 
         # Classification Metrics
         if "classification" in target or "int" in target:
-            metrics["accuracy"] = np.mean(featurePred == featureTrue)
+            metrics["accuracy"] = np.nanmean(featurePred == featureTrue)
 
         # Polar/Direction Metrics
         if "direction" in target or "head" in target:
@@ -4203,16 +4383,18 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             if featurePred.shape[1] == 1:
                 # Circular MAE
                 diff = (featurePred - featureTrue + np.pi) % (2 * np.pi) - np.pi
-                metrics["circular_mae"] = np.mean(np.abs(diff))
-                metrics["bias"] = np.mean(diff)
+                metrics["circular_mae"] = np.nanmean(np.abs(diff))
+                metrics["bias"] = np.nanmean(diff)
             elif featurePred.shape[1] == 2:
                 # Dot product for unit vectors
-                cos_sim = np.sum(featurePred * featureTrue, axis=1) / (
+                cos_sim = np.nansum(featurePred * featureTrue, axis=1) / (
                     np.linalg.norm(featurePred, axis=1)
                     * np.linalg.norm(featureTrue, axis=1)
                     + 1e-8
                 )
-                metrics["angular_error"] = np.mean(np.arccos(np.clip(cos_sim, -1, 1)))
+                metrics["angular_error"] = np.nanmean(
+                    np.arccos(np.clip(cos_sim, -1, 1))
+                )
 
         testOutput["metrics"] = metrics
         print(f"Metrics: {metrics}")
@@ -4269,8 +4451,8 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         windowSizeDecoder : int, the size of the window used to train the network. If None, it will be set to windowSizeMS.
         isPredLoss : bool
         """
-        # TODO: add option for windowSizeMS vs windowSizeDecoder consistency check, with striding as well
-        # Unpack kwargs
+        import gc
+
         l_function = kwargs.get("l_function", [])
         windowSizeDecoder = kwargs.get("windowSizeDecoder", None)
         windowSizeMS = kwargs.pop("windowSizeMS", 36)
@@ -4278,21 +4460,23 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         strideFactor = kwargs.get("strideFactor", 1)
         T_scaling = kwargs.get("T_scaling", None)
         extract_spikes_counts = kwargs.get("extract_spikes_counts", False)
+        keep_heavy_outputs = kwargs.get("keep_heavy_outputs", False)
+        decode_chunk_size = int(kwargs.get("decode_chunk_size", 50000))
 
-        # Create the folder
+        # Create output folder
         if windowSizeDecoder is None:
             folderName = str(windowSizeMS)
-            if not os.path.isdir(os.path.join(self.folderResultSleep, folderName)):
-                os.makedirs(os.path.join(self.folderResultSleep, folderName))
-        else:
-            folderName = f"{str(windowSizeMS)}_by_{str(windowSizeDecoder)}"
-            if not os.path.isdir(os.path.join(self.folderResultSleep, folderName)):
-                os.makedirs(os.path.join(self.folderResultSleep, folderName))
-
-        if windowSizeDecoder is None:
             windowSizeDecoder = windowSizeMS
+        else:
+            folderName = (
+                f"{str(windowSizeMS)}_by_{str(windowSizeDecoder)}"
+                if windowSizeDecoder != windowSizeMS
+                else str(windowSizeMS)
+            )
 
-        # make sure stride factor is integer and compatible
+        out_base_dir = os.path.join(self.folderResultSleep, folderName)
+        os.makedirs(out_base_dir, exist_ok=True)
+
         assert isinstance(strideFactor, int), "Stride factor must be an integer"
         windowStride = round(windowSizeMS / 1000 / strideFactor, 4)
         if windowStride < 0.036:
@@ -4301,10 +4485,9 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             )
             windowStride = 0.036
             if windowSizeMS / 1000 == 0.036:
-                # this way we dont have to recreate them.
                 strideFactor = 1
 
-        # Loading the weights
+        # Load weights once
         if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(
@@ -4313,34 +4496,17 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             )
             print("Loading the weights of the predLoss trained network")
         else:
-            try:
-                try:
-                    self.model = tf.keras.models.load_model(
-                        os.path.join(
-                            self.folderModels,
-                            str(windowSizeDecoder),
-                            "savedModels",
-                            "full_model.keras",
-                        ),
-                    )
-                    print(
-                        f"Directly loading the keras model from savedModels with windowSizeDecoder={windowSizeDecoder}"
-                    )
-                except Exception as e:
-                    print(f"could not load keras model due to {e}. Trying with weights")
-                    self.model.load_weights(
-                        os.path.join(
-                            self.folderModels,
-                            str(windowSizeDecoder),
-                            "savedModels",
-                            "full_cp.weights.h5",
-                        ),
-                        skip_mismatch=True,
-                    )
-                    print(
-                        f"Loading the weights of the trained network from savedModels with {windowSizeDecoder=}"
-                    )
-            except FileNotFoundError:
+            loaded = self.try_load_model(
+                winMS=int(windowSizeDecoder),
+                model_path=os.path.join(
+                    self.folderModels,
+                    str(windowSizeDecoder),
+                    "savedModels",
+                    "full_cp.weights.h5",
+                ),
+                isPredLoss=False,
+            )
+            if not loaded:
                 print("loading from savedModels failed, trying full checkpoint ")
                 self.model.load_weights(
                     os.path.join(
@@ -4354,8 +4520,33 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     f"Loading the weights of the trained network from full checkpoint with {windowSizeDecoder=}"
                 )
 
-        print("decoding sleep epochs")
+        # Filter outputs to avoid OOM from (N, 320, 192) spike_reconstruction
+        ignored_prefixes = ("spike_recon",)
+        active_output_names = [
+            name
+            for name in self.model.output_names
+            if keep_heavy_outputs or not name.startswith(ignored_prefixes)
+        ]
+
+        @tf.function(reduce_retracing=True)
+        def _infer_sleep_step(batch_inputs):
+            raw_out = self.model(batch_inputs, training=False)
+            if isinstance(raw_out, dict):
+                return {
+                    k: tf.cast(raw_out[k], tf.float32)
+                    for k in active_output_names
+                    if k in raw_out
+                }
+            out_map = dict(zip(self.model.output_names, raw_out))
+            return {
+                k: tf.cast(out_map[k], tf.float32)
+                for k in active_output_names
+                if k in out_map
+            }
+
+        print("decoding sleep epochs (OOM-safe single-pass mode)")
         predictions = {}
+
         for idsleep, sleepName in enumerate(behaviorData["Times"]["sleepNames"]):
             timeSleepStart = behaviorData["Times"]["sleepEpochs"][2 * idsleep][0]
             timeSleepStop = behaviorData["Times"]["sleepEpochs"][2 * idsleep + 1][0]
@@ -4366,28 +4557,22 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 sleepFilename = f"datasetSleep_stride{str(windowSizeMS)}.tfrec"
 
             print(
-                f"Decoding sleep epoch: {sleepName} from {timeSleepStart} to {timeSleepStop}. Dataset is {sleepFilename} with windowSizeMS={windowSizeMS} and strideFactor={strideFactor}."
+                f"Decoding sleep epoch: {sleepName} ({(timeSleepStop - timeSleepStart) / 3600:.2f} h) "
+                f"from {timeSleepStart} to {timeSleepStop} | {sleepFilename}."
             )
 
             totMask = get_epochs_mask(
                 behaviorData=behaviorData,
                 sleepEpochs=[[timeSleepStart, timeSleepStop]],
             )
-            print(
-                f"Total sleep duration: {(timeSleepStop - timeSleepStart) / 3600:.2f} hours for {sleepName}."
-            )
-
-            temp_h5_path = os.path.join(
-                self.folderResultSleep, str(folderName), f"temp_{sleepName}.h5"
-            )
-            print(
-                f"Will save {sleepName} preds to {os.path.join(self.folderResultSleep, str(folderName), sleepName)}"
-            )
 
             if isinstance(windowSizeMS, int) or len(windowSizeMS) == 1:
+                ws_scalar = (
+                    windowSizeMS[0] if isinstance(windowSizeMS, list) else windowSizeMS
+                )
                 datasets, counts = self._dataset_loading_pipeline(
                     sleepFilename,
-                    windowSizeMS,
+                    ws_scalar,
                     behaviorData,
                     totMask,
                     inference_mode=True,
@@ -4399,168 +4584,167 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                     **kwargs,
                 )
             elif isinstance(windowSizeMS, list):
-
-                def get_interleaved_dataset(
-                    window_sizes: list,
-                    weights: Optional[list] = None,
-                    **kwargs,
-                ):
-                    sub_datasets_test = []
-                    sub_counts = []
-                    print(
-                        "Loading and preparing interleaved datasets for window sizes:",
-                        window_sizes,
+                sub_datasets_test = []
+                sub_counts = []
+                for ws in windowSizeMS:
+                    tmp_stride_factor = strideFactor
+                    w_stride = round(ws / 1000 / tmp_stride_factor, 4)
+                    if w_stride < 0.036 and ws / 1000 == 0.036:
+                        tmp_stride_factor = 1
+                    sub_fname = (
+                        f"datasetSleep_stride{str(ws)}_factor{str(tmp_stride_factor)}.tfrec"
+                        if tmp_stride_factor > 1
+                        else f"datasetSleep_stride{str(ws)}.tfrec"
                     )
-                    ## Get datasets
-                    for ws in window_sizes:
-                        # TODO: create helper function to generate the filename based on window size and stride factor, to avoid code duplication ?
-                        tmp_stride_factor = strideFactor
-                        windowStride = round(ws / 1000 / tmp_stride_factor, 4)
-                        if windowStride < 0.036:
-                            windowStride = 0.036
-                            if ws / 1000 == 0.036:
-                                # this way we dont have to recreate them.
-                                tmp_stride_factor = 1
-
-                        print(
-                            f"Processing window size {ws} ms with stride factor {tmp_stride_factor}..."
-                        )
-                        if tmp_stride_factor > 1:
-                            f"dataset_stride{str(ws)}_factor{str(tmp_stride_factor)}.tfrec"
-                        else:
-                            f"dataset_stride{str(ws)}.tfrec"
-
-                        # Call your existing pipeline for each window size
-                        # Note: Ensure you disable .repeat() and .batch() inside the pipeline
-                        # so you can interleave individual examples first.
-                        ds, counts = self._dataset_loading_pipeline(
-                            sleepFilename,
-                            ws,
-                            behaviorData,
-                            totMask,
-                            inference_mode=True,
-                            onTheFlyCorrection=False,
-                            shuffle=False,
-                            is_sleep=True,
-                            timeSleepStart=timeSleepStart,
-                            timeSleepStop=timeSleepStop,
-                            is_interleaving_subdataset=True,
-                            **kwargs,
-                        )
-                        if "test" in ds:
-                            sub_datasets_test.append(ds["test"])
-                        sub_counts.append(counts)
-
-                    # Interleave them
-                    interleaved_ds_test = tf.data.Dataset.sample_from_datasets(
-                        sub_datasets_test, weights=weights, stop_on_empty_dataset=True
+                    ds, c_sub = self._dataset_loading_pipeline(
+                        sub_fname,
+                        ws,
+                        behaviorData,
+                        totMask,
+                        inference_mode=True,
+                        onTheFlyCorrection=False,
+                        shuffle=False,
+                        is_sleep=True,
+                        timeSleepStart=timeSleepStart,
+                        timeSleepStop=timeSleepStop,
+                        is_interleaving_subdataset=True,
+                        **kwargs,
                     )
+                    if "test" in ds:
+                        sub_datasets_test.append(ds["test"])
+                    sub_counts.append(c_sub)
 
-                    batch_size = kwargs.get("batch_size", self.params.batch_size)
-
-                    interleaved_ds_test = interleaved_ds_test.batch(
-                        batch_size, drop_remainder=True
-                    ).prefetch(4)
-
-                    interleaved_ds = {
-                        "test": interleaved_ds_test,
-                    }
-
-                    return interleaved_ds, sub_counts
-
-                datasets, subcounts = get_interleaved_dataset(windowSizeMS, **kwargs)
-                counts = subcounts[windowSizeMS.index(max(windowSizeMS))]
-
+                batch_size = kwargs.get("batch_size", self.params.batch_size)
+                interleaved_ds_test = (
+                    tf.data.Dataset.sample_from_datasets(
+                        sub_datasets_test,
+                        weights=None,
+                        stop_on_empty_dataset=True,
+                        seed=42,
+                    )
+                    .batch(batch_size, drop_remainder=True)
+                    .prefetch(4)
+                )
+                datasets = {"test": interleaved_ds_test}
+                counts = sub_counts[windowSizeMS.index(max(windowSizeMS))]
             else:
                 raise ValueError(
-                    "windowSizeMS must be either an int or a list of ints. Got {} of type: {}".format(
-                        windowSizeMS, type(windowSizeMS)
-                    )
+                    f"windowSizeMS must be int or list of ints, got {type(windowSizeMS)}"
                 )
 
             if kwargs.get("return_datasets", False):
                 return datasets, counts
 
             dataset = datasets["test"]
+            temp_h5_path = os.path.join(out_base_dir, f"temp_{sleepName}.h5")
+            staging_path = temp_h5_path + ".tmp"
+            if os.path.exists(staging_path):
+                os.remove(staging_path)
 
-            if os.path.exists(temp_h5_path):
-                print(
-                    f"Temporary HDF5 file {temp_h5_path} already exists. Loading predictions from disk."
-                )
-                preds_dict = h5py.File(temp_h5_path, "a")
-            else:
-                # Infer
-                print(f"Inferring {sleepName} values (Streaming to disk)")
+            # -----------------------------------------------------------------
+            # 1. SINGLE-PASS INFERENCE + METADATA STREAMED TO DISK (HDF5)
+            # -----------------------------------------------------------------
+            total_samples = 0
+            with h5py.File(staging_path, "w") as h5f:
+                for x_inputs, _ in tqdm(dataset, desc=f"Inferring {sleepName}"):
+                    batch_preds = _infer_sleep_step(x_inputs)
+                    b_len = int(x_inputs["time"].shape[0])
 
-                # 1. Create a temporary HDF5 file to act as your disk-backed dictionary
-                os.makedirs(os.path.dirname(temp_h5_path), exist_ok=True)
-                preds_dict = h5py.File(temp_h5_path, "w")
+                    meta_items = {
+                        "_meta_times": x_inputs["time"]
+                        .numpy()
+                        .reshape(b_len)
+                        .astype(np.float64),
+                        "_meta_posIndex": x_inputs["pos_index"]
+                        .numpy()
+                        .reshape(b_len)
+                        .astype(np.int32),
+                    }
+                    if extract_spikes_counts and "indexInDat" in x_inputs:
+                        meta_items["_meta_indexInDat"] = (
+                            x_inputs["indexInDat"].numpy().astype(np.int32)
+                        )
 
-                for x_inputs, _ in tqdm(dataset, desc=f"Predicting {sleepName}"):
-                    batch_preds = self.model(x_inputs, training=False)
-
-                    for key in self.model.output_names:
+                    for key in active_output_names:
                         arr = batch_preds[key].numpy()
-                        if arr.dtype == np.float32:
+                        # Keep spatial logits in float32 for accurate softmax; downcast latents to float16
+                        if arr.dtype == np.float32 and key.startswith("latent_"):
                             arr = arr.astype(np.float16)
-                        elif arr.dtype == np.int64:
-                            arr = arr.astype(np.int32)
+                        meta_items[key] = arr
 
-                        # Stream directly to the hard drive
-                        if key not in preds_dict:
-                            preds_dict.create_dataset(
-                                key,
+                    for ds_name, arr in meta_items.items():
+                        if ds_name not in h5f:
+                            h5f.create_dataset(
+                                ds_name,
                                 data=arr,
                                 maxshape=(None, *arr.shape[1:]),
-                                chunks=True,
+                                chunks=(min(max(b_len, 256), 4096), *arr.shape[1:]),
                             )
                         else:
-                            dset = preds_dict[key]
-                            current_size = dset.shape[0]
-                            dset.resize(current_size + arr.shape[0], axis=0)
-                            dset[current_size:] = arr
+                            dset = h5f[ds_name]
+                            cur = dset.shape[0]
+                            dset.resize(cur + arr.shape[0], axis=0)
+                            dset[cur:] = arr
 
-            # 2. Stream Latent Output (This is usually the biggest OOM culprit)
-            if "latent_output_pooled" not in preds_dict:
-                # Warning: If _predict_latent_output returns a massive array all at once,
-                # you may need to modify it to yield batches as well.
-                latent_output = self._predict_latent_output(dataset, verbose=1)
-                if latent_output is not None:
-                    preds_dict.create_dataset(
-                        "latent_output_pooled", data=latent_output
+                    total_samples += b_len
+
+            os.replace(staging_path, temp_h5_path)
+
+            # -----------------------------------------------------------------
+            # 2. CHUNKED DECODING FROM HDF5 (BOUNDED RAM)
+            # -----------------------------------------------------------------
+            if total_samples == 0:
+                print(
+                    f"Warning: 0 windows found for sleep epoch {sleepName}. Skipping."
+                )
+                if os.path.exists(temp_h5_path):
+                    os.remove(temp_h5_path)
+                continue
+
+            decoded_chunks = {}
+            with h5py.File(temp_h5_path, "r") as h5f:
+                full_times = h5f["_meta_times"][:]
+                full_pos_index = h5f["_meta_posIndex"][:]
+                full_index_in_dat = (
+                    h5f["_meta_indexInDat"][:]
+                    if "_meta_indexInDat" in h5f
+                    else np.empty((0,), dtype=np.int32)
+                )
+
+                pred_keys = [k for k in active_output_names if k in h5f]
+                for c_start in range(0, total_samples, decode_chunk_size):
+                    c_end = min(c_start + decode_chunk_size, total_samples)
+                    chunk_preds = {k: h5f[k][c_start:c_end] for k in pred_keys}
+                    chunk_decoded = self.decode_predictions(
+                        preds=chunk_preds,
+                        T_scaling=T_scaling,
+                        l_function=l_function,
                     )
+                    for k_dec, v_dec in chunk_decoded.items():
+                        if (
+                            isinstance(v_dec, np.ndarray)
+                            and v_dec.ndim >= 1
+                            and v_dec.shape[0] == (c_end - c_start)
+                        ):
+                            decoded_chunks.setdefault(k_dec, []).append(v_dec)
+                        elif k_dec not in decoded_chunks:
+                            decoded_chunks[k_dec] = v_dec
 
-            (
-                full_feature_true,
-                full_times,
-                full_times_behavior,
-                full_pos_index,
-                windowmaskSpeed,
-                dict_spike_counts,
-                list_index_in_dat,
-            ) = self._extract_metadata_from_dataset(
-                dataset, None, extract_spikes_counts=extract_spikes_counts
-            )
+            decoded_results = {
+                k: (np.concatenate(v, axis=0) if isinstance(v, list) else v)
+                for k, v in decoded_chunks.items()
+            }
+            decoded_chunks.clear()
 
-            decoded_results = self.decode_predictions(
-                preds=preds_dict,
-                T_scaling=T_scaling,
-                l_function=l_function,
-            )
-
-            full_index_raw = [
-                row.tolist() for batch in list_index_in_dat for row in batch
-            ]
-            predictions[sleepName] = {
+            sleep_res = {
                 "times": full_times,
                 "posIndex": full_pos_index,
-                "indexInDat": full_index_raw,
+                "indexInDat": full_index_in_dat,
             }
             for name, spec in decoded_results.items():
-                if name not in predictions[sleepName]:
-                    predictions[sleepName][name] = spec
+                if name not in sleep_res:
+                    sleep_res[name] = spec
 
-            # Merge other metrics from decoding
             for k in [
                 "projPred",
                 "projTruePos",
@@ -4572,21 +4756,36 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 "maxp",
                 "T_scaling",
             ]:
-                if k in decoded_results.keys():
-                    predictions[sleepName][k] = decoded_results[k]
+                if k in decoded_results:
+                    sleep_res[k] = decoded_results[k]
 
             print(f"Saving results for sleep epoch: {sleepName}")
             self.saveResults(
-                predictions[sleepName],
+                sleep_res,
                 folderName=folderName,
                 sleep=True,
                 sleepName=sleepName,
                 phase="",
             )
-            # clean the temp HDF5 file
-            preds_dict.close()
+
+            # Retain lightweight summary in return dict; free large arrays immediately
+            predictions[sleepName] = {
+                "times": sleep_res["times"],
+                "posIndex": sleep_res["posIndex"],
+                "featurePred": sleep_res.get("featurePred"),
+                "Hn": sleep_res.get("Hn"),
+                "maxp": sleep_res.get("maxp"),
+            }
+            del (
+                sleep_res,
+                decoded_results,
+                full_times,
+                full_pos_index,
+                full_index_in_dat,
+            )
             if os.path.exists(temp_h5_path):
                 os.remove(temp_h5_path)
+            gc.collect()
 
         return predictions
 
@@ -5486,23 +5685,23 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 print(
                     f"Shuffling indices for group {group_id} to test null hypothesis..."
                 )
-                # We only want to shuffle the non-zero indices
-                # Extract values, shuffle them, and put them back
-                mask = indices_tensor > 0
-                non_zero_indices = tf.boolean_mask(indices_tensor, mask)
-                shuffled_values = tf.random.shuffle(non_zero_indices)
+                # Permute valid (non-padded, groups >= 0) spike slots across ALL groups
+                valid_mask = groups >= 0
+                valid_groups = tf.boolean_mask(groups, valid_mask)
+                shuffled_groups = tf.random.shuffle(valid_groups)
+                positions = tf.where(valid_mask)
+                groups = tf.tensor_scatter_nd_update(groups, positions, shuffled_groups)
+                vals["groups"] = groups
 
-                # Use scatter_nd to put shuffled values back into a zero-filled tensor
-                # We need the positions for scattering
-                positions = tf.where(mask)
-                indices_tensor = tf.scatter_nd(
-                    indices=positions,
-                    updates=shuffled_values,
-                    shape=tf.cast(tf.shape(groups), tf.int64),
+            for group_id in range(self.params.nGroups):
+                is_in_group = tf.equal(groups, group_id)
+                relative_indices = tf.cast(
+                    tf.cumsum(tf.cast(is_in_group, tf.int32)), tf.int32
                 )
-            vals[f"indices{group_id}"] = indices_tensor
+                indices_tensor = tf.where(is_in_group, relative_indices, 0)
+                vals[f"indices{group_id}"] = indices_tensor
 
-        return vals
+            return vals
 
     # used in the data pipepline some day?
     def create_indices_w_temporal_sequence(self, vals, addLinearizationTensor=False):
@@ -5820,7 +6019,10 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                         continue
 
                     # Downcast numeric types to save memory and write bandwidth
-                    if arr.dtype == np.float32 and k not in ["times", "timeStepsPred"]:
+                    if arr.dtype == np.float32 and k.lower() not in [
+                        "times",
+                        "timestepspred",
+                    ]:
                         arr = arr.astype(np.float16)
                     elif arr.dtype == np.int64:
                         arr = arr.astype(np.int32)
@@ -5932,7 +6134,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         grid_size = kwargs.get(
             "grid_size", getattr(self.params, "GaussianGridSize", DEFAULT_GRIDSIZE)
         )
-        sigma = kwargs.get("sigma", getattr(self.params, "GaussianSigma", 0.03))
+        sigma = kwargs.get("sigma", getattr(self.params, "GaussianSigma", 0.08))
         name = kwargs.get("name", "gaussian_heatmap")
 
         print("Setting up GaussianHeatmapLayer...")
@@ -6303,6 +6505,62 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         # Get final predictions
         predictions = transformer_model.predict(transformer_inputs)
         return predictions
+
+    def try_load_model(
+        self,
+        winMS: int,
+        model_path: Optional[str] = None,
+        isPredLoss=False,
+        force_weights: bool = False,
+    ):
+        """
+        Try to load a model from the specified path. If the model does not exist, return None.
+
+        Args:
+            winMS (int): Window size in milliseconds for the model.
+            model_path (str): Path to the model directory.
+            isPredLoss (bool): Whether to load the prediction loss model.
+
+        Returns:
+            loaded: bool: True if the model was loaded successfully, False otherwise.
+        """
+
+        loaded = False
+        try:
+            try:
+                if force_weights:
+                    raise ValueError("Force weights is True, skipping full model load.")
+                full_model_path = os.path.join(
+                    self.folderModels,
+                    str(winMS),
+                    "savedModels",
+                    "full_model.keras",
+                )
+                self.model = tf.keras.models.load_model(full_model_path)
+                print(
+                    f"Loaded full keras model for winMS {winMS} from {full_model_path}"
+                )
+            except Exception as e:
+                if model_path is None:
+                    model_path = os.path.join(
+                        self.folderModels,
+                        str(winMS),
+                        "savedModels",
+                        "full_cp.weights.h5",
+                    )
+
+                    warnings.warn(
+                        f"Model path should be provided if loading full model fails; will still try with default path: {model_path}"
+                    )
+                self.model.load_weights(model_path, skip_mismatch=True)
+                print(
+                    "Could not load the full model in keras format, loaded weights only because:",
+                    e,
+                )
+            loaded = True
+        except Exception as e:
+            warnings.warn(f"Error loading weights for model at {model_path}: {e}")
+        return loaded
 
     @classmethod
     def clear_session(cls):

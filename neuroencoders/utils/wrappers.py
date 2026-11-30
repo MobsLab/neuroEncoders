@@ -1768,11 +1768,11 @@ def loadBunch_Of_LFP(
 
 def compute_matrix_correlation(matrix_A, matrix_B):
     # Center the rows (subtract the mean of each neuron's tuning curve)
-    A_centered = matrix_A - matrix_A.mean(axis=1, keepdims=True)
-    B_centered = matrix_B - matrix_B.mean(axis=1, keepdims=True)
+    A_centered = matrix_A - np.nanmean(matrix_A, axis=1, keepdims=True)
+    B_centered = matrix_B - np.nanmean(matrix_B, axis=1, keepdims=True)
 
     # Compute the dot product along the bins, normalized by the norms
-    numerator = np.sum(A_centered * B_centered, axis=1)
+    numerator = np.nansum(A_centered * B_centered, axis=1)
     denominator = np.linalg.norm(A_centered, axis=1) * np.linalg.norm(
         B_centered, axis=1
     )

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 
+import multiprocessing as mp
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
 from warnings import warn
@@ -17,6 +21,7 @@ from matplotlib.legend_handler import HandlerTuple
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from matplotlib.ticker import FuncFormatter, MaxNLocator
+from scipy.ndimage import gaussian_filter
 from scipy.stats import gaussian_kde
 from sklearn.metrics import (
     accuracy_score,
@@ -27,7 +32,10 @@ from sklearn.metrics import (
 )
 
 from neuroencoders.importData import epochs_management as ep
-from neuroencoders.utils.global_classes import DataHelper
+from neuroencoders.utils.global_classes import (
+    DEFAULT_GRIDSIZE,
+    DataHelper,
+)
 from neuroencoders.utils.viz_params import (
     ALL_STIMS_COLOR,
     ALPHA_DELTA_LINE,
@@ -57,6 +65,9 @@ from neuroencoders.utils.viz_params import (
     VLINES,
     WITH_REF_BG,
 )
+
+# Module-level global used only with 'fork' to avoid pickling DataHelper
+_FORK_PLOTTER = None
 
 
 def _time_format_logic(x, full=False):
@@ -121,6 +132,7 @@ class AnimatedPositionPlotter:
                 CAUTION! when using predicted positions, you must provide a posIndex and a prediction time to match the positions with the predictions.
         """
         self.data_helper = data_helper
+        self.show_summary_row = False
         start_stim = self.data_helper.fullBehavior["Times"].get("start_stim", None)
         self.usePosMat = with_posMat
         if start_stim is not None:
@@ -129,6 +141,7 @@ class AnimatedPositionPlotter:
         self.lin_movie_duration = lin_movie_duration
         self.figsize = figsize
         self.dim_name = self.data_helper.target.capitalize()  # Default dimension name
+        self.network_path = kwargs.get("network_path", None)
         self.fourD_analysis_mode = fourD_analysis_mode
         self.l_function = kwargs.get("l_function", None)
         self.linear_position_mode = linear_position_mode
@@ -149,7 +162,9 @@ class AnimatedPositionPlotter:
         # Animation parameters
         self.current_frame = 0
         self.total_frames = len(self.positions)
-        self.output_dir = kwargs.get("output_dir", Path.cwd() / "output_plots")
+        self.output_dir = kwargs.get("output_dir", None)
+        if self.output_dir is None:
+            self.output_dir = Path.cwd() / "output_plots"
 
         if kwargs.get("setup_plot", False):
             # If setup_plot is True, we immediately setup the plot
@@ -266,12 +281,6 @@ class AnimatedPositionPlotter:
         if self.plot_stims:
             self.start_stim = self.data_helper.fullBehavior["Times"]["start_stim"]
             self.stop_stim = self.data_helper.fullBehavior["Times"]["stop_stim"]
-            self.start_freeze = self.data_helper.fullBehavior["Times"].get(
-                "start_freeze", None
-            )
-            self.stop_freeze = self.data_helper.fullBehavior["Times"].get(
-                "stop_freeze", None
-            )
             if self.usePosMat:
                 self.PosMat = self.data_helper.fullBehavior["Times"]["PosMat"]
                 if self.PosMat is not None:
@@ -406,7 +415,6 @@ class AnimatedPositionPlotter:
             else:
                 stim_indices = np.where(self.PosMatStimMask)[0]
                 self.stim_indices = np.where(np.isin(self.posIndex, stim_indices))[0]
-                print(self.stim_indices)
 
             if self.tRipples is not None:
                 # same as stim indices, give a bit of room for the time matching
@@ -428,17 +436,17 @@ class AnimatedPositionPlotter:
                 )
                 self.ripples_indices = self.ripples_indices[self.ripples_indices != -1]
 
+            self.stim_indices = np.sort(self.stim_indices)
+            if self.tRipples is not None:
+                self.ripples_indices = np.sort(self.ripples_indices)
+
             # same reasoning for freezing epochs
-            self.FreezeEpochs = np.array(
-                [
-                    [start, stop]
-                    for start, stop in zip(self.start_freeze, self.stop_freeze)
-                    if start <= self.positionTime[-1] + 0.2
-                    and start >= self.positionTime[0] - 0.2
-                    and stop <= self.positionTime[-1] + 0.2
-                    and stop >= self.positionTime[0] - 0.2
-                ]
-            ).reshape(-1, 2)
+            self.FreezeEpochs = self.data_helper.get_freeze_epochs()
+            from pynapple import Ts
+
+            self.FreezeEpochs = self.FreezeEpochs.intersect(
+                Ts(self.positionTime).time_support
+            )
             self.start_freeze = self.FreezeEpochs[:, 0]
             self.stop_freeze = self.FreezeEpochs[:, 1]
 
@@ -544,6 +552,12 @@ class AnimatedPositionPlotter:
             ):
                 dim = "Head Direction"
                 self.dim_name = "Head Direction"
+            elif (
+                self.data_helper.target.lower() == "posandheaddirection"
+                or self.positions.shape[1] > 2
+            ):
+                dim = "Head Direction"
+                self.dim_name = "Head Direction"
             elif self.data_helper.target.lower() == "direction":
                 dim = "direction"
                 self.dim_name = "Direction"
@@ -585,7 +599,8 @@ class AnimatedPositionPlotter:
                     self.dim = self.dim[self.totMask]
                     self.dim = self.dim[self.true_valid_indices]
             elif dim == "Head Direction":
-                self.dim = np.array(self.data_helper.positions[:, 3]).flatten()
+                # WARNING: hard coded for now
+                self.dim = np.array(self.data_helper.positions[:, 2]).flatten()
                 self.dim_name = "Head Direction"
                 # self.lin_dim = self.data_helper.positions[:, 2]
                 if self.posIndex is not None:
@@ -654,11 +669,11 @@ class AnimatedPositionPlotter:
                         self.predicted_dim = self.predicted.copy()
                         self.predicted_dim_name = "PosHDSpeed"
                     elif predicted_dim == "Head Direction":
-                        if self.predicted.shape[1] < 4:
+                        if self.predicted.shape[1] < 3:
                             raise ValueError(
-                                "Predicted positions must have at least 4 dimensions for head direction."
+                                "Predicted positions must have at least 3 dimensions for head direction."
                             )
-                        self.predicted_dim = self.predicted[:, 3]
+                        self.predicted_dim = self.predicted[:, 2]
                         # self.lin_dim_pred = self.predicted[:, 2]
                         self.predicted_dim_name = "Head Direction"
                         self.predicted = self.predicted[:, :2]
@@ -743,6 +758,100 @@ class AnimatedPositionPlotter:
                     self.predicted, interval=1 / (15)
                 )
 
+        if self.predicted is not None:
+            errs = np.linalg.norm(self.predicted[:, :2] - self.positions[:, :2], axis=1)
+            valid = ~np.isnan(errs)
+            cum_sum = np.cumsum(np.where(valid, errs, 0.0))
+            cum_cnt = np.cumsum(valid)
+            self.cum_pos_error = np.divide(
+                cum_sum, cum_cnt, out=np.full_like(cum_sum, np.nan), where=cum_cnt > 0
+            )
+        n_bins = kwargs.get("n_bins", DEFAULT_GRIDSIZE)
+        if isinstance(n_bins, tuple) and len(n_bins) == 2:
+            n_bins = max(n_bins)
+        self._precompute_summary_row_data(n_bins=n_bins)
+
+    def _precompute_summary_row_data(self, n_bins: int = 40):
+        """Precompute stateless arrays for the cumulative freezing & 2D occupancy row."""
+        self.summary_n_bins = n_bins
+
+        # 1. Time weights for % of analysed phase
+        if len(self.positionTime) > 1:
+            dt = np.diff(self.positionTime, prepend=self.positionTime[0])
+            med_dt = np.median(dt[dt > 0]) if np.any(dt > 0) else 1.0
+            dt[0] = med_dt
+            dt = np.clip(
+                dt, 0.0, 5.0 * med_dt
+            )  # prevent huge epoch gaps from skewing %
+        else:
+            dt = np.array([1.0])
+
+        total_mask = (
+            ep.inEpochsMask(self.positionTime, self.FreezeEpochs)
+            if hasattr(self, "FreezeEpochs")
+            else np.zeros(len(self.positionTime), dtype=bool)
+        )
+        masked_dt = dt * total_mask
+        total_freeze_time = np.sum(masked_dt)
+
+        if total_freeze_time > 0:
+            self.freeze_cumsum_total = np.cumsum(masked_dt) / total_freeze_time * 100.0
+        else:
+            self.freeze_cumsum_total = np.zeros_like(dt)
+
+        # Fast & slow breathing freezing cumsum (%) via pynapple IntervalSets
+        self.freeze_cumsum_fast = None
+        self.freeze_cumsum_slow = None
+        denom = max(total_freeze_time, 1e-10)  # avoid division by zero
+        try:
+            fast_iset = self.data_helper.get_fast_breathing_freeze_epochs(
+                network_path=self.network_path
+            )
+            fast_mask = ep.inEpochsMask(self.positionTime, fast_iset) & total_mask
+            self.freeze_cumsum_fast = (
+                np.cumsum(dt * fast_mask) / denom * 100.0
+                if total_freeze_time > 0
+                else np.zeros_like(dt, dtype=float)
+            )
+        except Exception as e:
+            warn(f"Could not compute fast-breathing freeze epochs: {e}")
+
+        try:
+            slow_iset = self.data_helper.get_slow_breathing_freeze_epochs(
+                network_path=self.network_path
+            )
+            slow_mask = ep.inEpochsMask(self.positionTime, slow_iset) & total_mask
+            self.freeze_cumsum_slow = (
+                np.cumsum(dt * slow_mask) / denom * 100.0
+                if total_freeze_time > 0
+                else np.zeros_like(dt, dtype=float)
+            )
+        except Exception as e:
+            warn(f"Could not compute slow-breathing freeze epochs: {e}")
+
+        self._true_pos_bins = self._precompute_pos_bins(self.positions[:, :2], n_bins)
+
+        if self.predicted is not None:
+            self._pred_pos_bins = self._precompute_pos_bins(
+                self.predicted[:, :2], n_bins
+            )
+            mov_mask = self._get_mov_epochs_mask()
+            if mov_mask is not None:
+                # Keep full length N; NaN out immobility frames so frame slicing stays aligned
+                self._pred_fast_coords = np.where(
+                    mov_mask[:, None], self.predicted[:, :2], np.nan
+                )
+                self._pred_pos_bins_fast = self._precompute_pos_bins(
+                    self._pred_fast_coords, n_bins
+                )
+            else:
+                self._pred_fast_coords = None
+                self._pred_pos_bins_fast = None
+        else:
+            self._pred_pos_bins = None
+            self._pred_fast_coords = None
+            self._pred_pos_bins_fast = None
+
     def _validate_data(self):
         """Validate that the data helper has the required attributes with correct shapes."""
         if not hasattr(self.data_helper, "positions"):
@@ -817,18 +926,28 @@ class AnimatedPositionPlotter:
         """
         usedark = kwargs.get("dark_theme", False)
         plt.style.use("dark_background") if usedark else plt.style.use("default")
+        self.show_summary_row = kwargs.get("show_summary_row", True)
 
         if self.linpositions is None:
             raise ValueError(
                 "Linear positions are required for multipanel plot. Either use linear_position_mode=True or provide linearized_true data."
             )
 
-        self.fig = plt.figure(figsize=self.figsize)
+        if self.show_summary_row:
+            self.fig = plt.figure(figsize=(self.figsize[0], self.figsize[1] + 3))
+        else:
+            self.fig = plt.figure(figsize=self.figsize)
         self.fig.patch.set_facecolor("#1a1a2e" if usedark else "white")
 
-        # Create grid layout
-        gs = self.fig.add_gridspec(2, 2, height_ratios=[1.5, 0.5])
-
+        if self.show_summary_row:
+            gs = self.fig.add_gridspec(
+                3,
+                2,
+                height_ratios=[2.8, 0.65, 0.85],
+                hspace=0.28,
+            )
+        else:
+            gs = self.fig.add_gridspec(2, 2, height_ratios=[2.2, 0.6], hspace=0.22)
         # Setup trajectory plot (top side, spans both columns)
         self._setup_trajectory_panel(
             gs,
@@ -888,16 +1007,158 @@ class AnimatedPositionPlotter:
             lin_dim=lin_dim,
             **kwargs,
         )
-
+        if self.show_summary_row:
+            self._setup_summary_row(gs, dark_theme=usedark, **kwargs)
         plt.tight_layout()
 
         return self.fig, self.axes
+
+    def _setup_summary_row(self, gs, **kwargs):
+        """Setup bottom row: cumulative freezing (%) + cumulative 2D visited heatmaps (true & predicted)."""
+        usedark = kwargs.get("dark_theme", False)
+        n_bins = kwargs.get("n_bins", DEFAULT_GRIDSIZE)
+        if isinstance(n_bins, tuple) or isinstance(n_bins, list) and len(n_bins) == 2:
+            n_bins = max(n_bins)
+        else:
+            n_bins = int(n_bins) if isinstance(n_bins, (int, float)) else 40
+
+        self.summary_sigma = kwargs.get("summary_sigma", 1.5)
+        self._precompute_summary_row_data(n_bins=n_bins)
+
+        has_pred = self.predicted is not None
+        has_fast_pred = self._pred_fast_coords is not None
+        n_cols = 2 + int(has_pred) + int(has_fast_pred)
+        subgs = gs[2, :].subgridspec(
+            1,
+            n_cols,
+            width_ratios=[1.5] + [1] * (n_cols - 1),
+        )
+        fg_color = "white" if usedark else "black"
+        bg_color = "#0f0f23" if usedark else "white"
+
+        # --- Panel 1: Cumulative Freezing (% of phase) ---
+        ax_f = self.fig.add_subplot(subgs[0, 0])
+        self.axes["freeze_cumsum"] = ax_f
+        ax_f.set_facecolor(bg_color)
+        ax_f.tick_params(colors=fg_color)
+
+        (self.artists["freeze_cumsum_total"],) = ax_f.plot(
+            [],
+            [],
+            color=kwargs.get("freeze_color", FREEZING_LINE_COLOR),
+            linewidth=2.5,
+            label="Total Freezing",
+        )
+        if self.freeze_cumsum_fast is not None:
+            (self.artists["freeze_cumsum_fast"],) = ax_f.plot(
+                [],
+                [],
+                color="#ff6b6b",
+                linestyle="--",
+                linewidth=1.8,
+                label="Fast Breathing Freeze",
+            )
+        if self.freeze_cumsum_slow is not None:
+            (self.artists["freeze_cumsum_slow"],) = ax_f.plot(
+                [],
+                [],
+                color="#4ecdc4",
+                linestyle="-.",
+                linewidth=1.8,
+                label="Slow Breathing Freeze",
+            )
+        self.artists["freeze_cursor"] = ax_f.axvline(
+            self.positionTime[0],
+            color=fg_color,
+            linestyle=":",
+            alpha=0.6,
+            linewidth=1.2,
+        )
+
+        self.freeze_window = kwargs.get("freeze_window", self.lin_movie_duration * 4)
+        self.freeze_min_ylim = kwargs.get(
+            "freeze_min_ylim", 30.0
+        )  # minimum Y-axis ceiling (%)
+
+        ax_f.set_title("Cumulative Freezing (% of phase)", color=fg_color)
+        ax_f.set_xlabel("Time (hh:mm:ss)", color=fg_color)
+        ax_f.set_ylabel("Freezing (%)", color=fg_color)
+        ax_f.xaxis.set_major_formatter(
+            FuncFormatter(lambda x, pos=None: _time_format_logic(x))
+        )
+        ax_f.xaxis.set_major_locator(MaxNLocator(nbins=5, prune="both"))
+        ax_f.grid(True, alpha=0.3)
+        ax_f.legend(loc="upper left", fontsize=8, framealpha=0.5)
+
+        # --- Helper for the two 2D Cumulative Visited Heatmaps ---
+        cmap = plt.get_cmap(kwargs.get("visited_cmap", "cmc.batlow")).copy()
+        cmap.set_bad(color=bg_color, alpha=0.0)
+
+        def _init_heatmap_ax(col_idx, key_prefix, title):
+            ax_h = self.fig.add_subplot(subgs[0, col_idx])
+            self.axes[f"visited_{key_prefix}"] = ax_h
+            ax_h.set_facecolor(bg_color)
+            ax_h.set_xlim(0, 1)
+            ax_h.set_ylim(0, 1)
+            ax_h.set_aspect("equal")
+            ax_h.set_xticks([])
+            ax_h.set_yticks([])
+            ax_h.set_title(title, color=fg_color)
+
+            # Maze walls & zones
+            for coords, col, lw in [
+                (self.data_helper.maze_coords, fg_color, 2.5),
+                (self.data_helper.shock_zone, SHOCK_COLOR, 1.5),
+                (self.data_helper.safe_zone, SAFE_COLOR, 1.5),
+            ]:
+                arr = np.asarray(coords)
+                if arr.ndim == 2 and arr.shape[1] == 2:
+                    ax_h.plot(arr[:, 0], arr[:, 1], color=col, linewidth=lw, zorder=3)
+
+            self.artists[f"visited_img_{key_prefix}"] = ax_h.imshow(
+                np.ma.masked_all((n_bins, n_bins)),
+                extent=(0, 1, 0, 1),
+                origin="lower",
+                cmap=cmap,
+                interpolation="bilinear",
+                zorder=2,
+            )
+            if self.plot_stims:
+                self.artists[f"visited_stims_{key_prefix}"] = ax_h.scatter(
+                    [],
+                    [],
+                    c=kwargs.get("shock_color", SHOCK_COLOR),
+                    s=120,
+                    marker="*",
+                    zorder=5,
+                    alpha=0.6,
+                )
+                self.artists[f"visited_ripples_{key_prefix}"] = ax_h.scatter(
+                    [],
+                    [],
+                    c=kwargs.get("ripples_color", RIPPLES_COLOR),
+                    s=90,
+                    marker="*",
+                    zorder=5,
+                    alpha=0.6,
+                )
+
+        # --- Panel 2: True Visited 2D Heatmap ---
+        _init_heatmap_ax(1, "true", "Cumulative Visited (True)")
+
+        # --- Panel 3: Predicted Visited 2D Heatmap ---
+        if has_pred:
+            _init_heatmap_ax(2, "pred", "Cumulative Visited (Predicted)")
+            _init_heatmap_ax(
+                3, "pred_fast", "Cumulative Visited (Predicted, MovEpochs)"
+            )
 
     def _setup_multipanel_plot(self, **kwargs):
         """
         Setup the matplotlib figure and axes for multipanel viewing mode (1 panel for Shock/Safe; 1 for forward/reverse prediction, 1 for a movie of linear position).
         """
         usedark = kwargs.get("dark_theme", False)
+        self.show_summary_row = kwargs.get("show_summary_row", False)
         plt.style.use("dark_background") if usedark else plt.style.use("default")
 
         if self.linpositions is None:
@@ -905,11 +1166,21 @@ class AnimatedPositionPlotter:
                 "Linear positions are required for multipanel plot. Either use linear_position_mode=True or provide linearized_true data."
             )
 
-        self.fig = plt.figure(figsize=self.figsize)
+        if self.show_summary_row:
+            self.fig = plt.figure(figsize=(self.figsize[0], self.figsize[1] + 3))
+        else:
+            self.fig = plt.figure(figsize=self.figsize)
         self.fig.patch.set_facecolor("#1a1a2e" if usedark else "white")
 
-        # Create grid layout
-        gs = self.fig.add_gridspec(2, 2, height_ratios=[1.5, 0.5])
+        if self.show_summary_row:
+            gs = self.fig.add_gridspec(
+                3,
+                2,
+                height_ratios=[2.8, 0.65, 0.85],
+                hspace=0.28,
+            )
+        else:
+            gs = self.fig.add_gridspec(2, 2, height_ratios=[2.2, 0.6], hspace=0.22)
 
         # Setup trajectory plot (top side, spans both columns if predicted is None, else spans only one)
         self._setup_trajectory_panel(
@@ -968,6 +1239,9 @@ class AnimatedPositionPlotter:
 
         # Setup linearized position movie (bottom)
         self._setup_linpos_movie(gs, dark_theme=usedark, **kwargs)
+
+        if self.show_summary_row:
+            self._setup_summary_row(gs, dark_theme=usedark, **kwargs)
 
         plt.tight_layout()
 
@@ -1224,8 +1498,8 @@ class AnimatedPositionPlotter:
         )
         ax.legend(ax_handles, ax_labels, loc="lower left", fontsize=10, framealpha=0.5)
         ax.xaxis.set_major_formatter(
-            FuncFormatter(time_formatter_vec_full)
-        )  # Format x-axis as time
+            FuncFormatter(lambda x, pos=None: _time_format_logic(x, full=True))
+        )
         ax.xaxis.set_major_locator(MaxNLocator(nbins=5, prune="both"))
 
     def _setup_polar_panel(self, gs, **kwargs):
@@ -1334,7 +1608,7 @@ class AnimatedPositionPlotter:
 
     def _setup_trajectory_panel_logic(
         self,
-        ax: plt.Axes,
+        ax,
         **kwargs,
     ):
         """
@@ -1482,6 +1756,14 @@ class AnimatedPositionPlotter:
         if not hasattr(self, "binary_colors"):
             self.binary_colors = {}
         self.binary_colors[name_axis] = binary_colors  # boolean flag for binary colors
+        if not hasattr(self, "binary_rgb_lut"):
+            self.binary_rgb_lut = {}
+        self.binary_rgb_lut[name_axis] = np.array(
+            [
+                mcolors.to_rgb(shock_color),
+                mcolors.to_rgb(safe_color),
+            ]
+        )
         self.shock_color = shock_color
         self.safe_color = safe_color
         if not hasattr(self, "norm"):
@@ -1977,17 +2259,12 @@ class AnimatedPositionPlotter:
                 zorder=1,  # Behind the trajectory
             )
 
-    def get_linearized_point(self, pos_frac):
-        """Given a linearized position (0 to 1), return x, y on path."""
-        distance_along = pos_frac * self.total_length
-        for i in range(len(self.cum_lengths) - 1):
-            if self.cum_lengths[i] <= distance_along <= self.cum_lengths[i + 1]:
-                t = (distance_along - self.cum_lengths[i]) / (
-                    self.cum_lengths[i + 1] - self.cum_lengths[i]
-                )
-                point = (1 - t) * self.linear_path[i] + t * self.linear_path[i + 1]
-                return point
-        return self.linear_path[-1]
+    def get_linearized_point(self, pos_frac: float):
+        dist = pos_frac * self.total_length
+        return (
+            np.interp(dist, self.cum_lengths, self.linear_path[:, 0]),
+            np.interp(dist, self.cum_lengths, self.linear_path[:, 1]),
+        )
 
     def _add_custom_lines(self, ax, name_axis, colors, styles, widths, alpha):
         """Add custom line segments (like maze walls, boundaries, etc.)."""
@@ -2065,6 +2342,9 @@ class AnimatedPositionPlotter:
         if self.fourD_analysis_mode:
             self._update_polar_panel(frame)
             self._update_speed_panel(frame)
+
+        if self.show_summary_row:
+            self._update_summary_row(frame)
 
         if kwargs.get("save_path", None) is not None:
             save_path = kwargs["save_path"]
@@ -2181,6 +2461,23 @@ class AnimatedPositionPlotter:
             ax.set_aspect("equal")
         return self.flatten_artists()
 
+    def _get_visible_event_indices(
+        self,
+        sorted_indices: np.ndarray,
+        frame: int,
+        window: int,
+        max_stars: Optional[int] = None,
+    ) -> np.ndarray:
+        if sorted_indices is None or len(sorted_indices) == 0:
+            return np.empty(0, dtype=int)
+        win_start = max(0, frame + 1 - window)
+        i0 = np.searchsorted(sorted_indices, win_start, side="left")
+        i1 = np.searchsorted(sorted_indices, frame, side="right")
+        visible = sorted_indices[i0:i1]
+        if max_stars is not None and len(visible) > max_stars:
+            visible = visible[-max_stars:]
+        return visible
+
     def _update_trajectory_panel(self, frame, start_idx, end_idx):
         """Update the main trajectory panel using the same logic as simple animate_frame."""
         if end_idx <= start_idx:
@@ -2250,27 +2547,9 @@ class AnimatedPositionPlotter:
 
             # Update trail points with direction colors AND alpha gradients
             if self.binary_colors[name_axis]:
-                # Binary color mapping
-                trail_colors = [
-                    self.colormap[name_axis][int(d)] for d in trail_directions
-                ]
-                # apply lighten_color to trail colors
-                trail_colors = [
-                    lighten_color(color, factor)
-                    for color, factor in zip(
-                        trail_colors, np.linspace(0.2, 1, len(trail_colors))
-                    )
-                ]
-                # switch to rgba to handle alpha
-                trail_colors_rgba = []
-                for i, d in enumerate(trail_directions):
-                    base_color = trail_colors[i]
-                    # Convert to RGBA with alpha
-                    rgba = (*mcolors.to_rgb(base_color), alphas[i])
-                    trail_colors_rgba.append(rgba)
-
+                base_rgb = self.binary_rgb_lut[name_axis][trail_directions.astype(int)]
                 self.artists[name_axis]["points"].set_offsets(trail_positions)
-                self.artists[name_axis]["points"].set_color(trail_colors_rgba)
+                self.artists[name_axis]["points"].set_color(base_rgb)
                 if (
                     self.predicted is not None
                     and self.artists[name_axis]["predicted_points"] is not None
@@ -2279,13 +2558,10 @@ class AnimatedPositionPlotter:
                         self.predicted_colormap[name_axis][int(d)]
                         for d in trail_directions_predicted
                     ]
-                    trail_colors_predicted = [
-                        lighten_color(color, factor)
-                        for color, factor in zip(
-                            trail_colors_predicted,
-                            np.linspace(0.2, 1, len(trail_colors_predicted)),
-                        )
+                    base_rgb_predicted = self.binary_rgb_lut[name_axis][
+                        trail_directions_predicted.astype(int)
                     ]
+                    trail_colors_predicted = lighten_rgba_trail(base_rgb_predicted)
                     trail_colors_predicted_rgba = []
                     for i, d in enumerate(trail_directions_predicted):
                         if not np.isnan(d).any():
@@ -2310,12 +2586,7 @@ class AnimatedPositionPlotter:
                     trail_colors = self.colormap[name_axis](
                         self.norm[name_axis](trail_directions)
                     )
-                    trail_colors = [
-                        lighten_color(color, factor)
-                        for color, factor in zip(
-                            trail_colors, np.linspace(0.2, 1, len(trail_colors))
-                        )
-                    ]
+                    trail_colors = lighten_rgba_trail(trail_colors)
                 else:
                     # If dim_name is dummy, use a gradient color from pale red to intense red
                     trail_colors = [
@@ -2344,13 +2615,10 @@ class AnimatedPositionPlotter:
                         trail_predicted_colors = self.predicted_colormap[name_axis](
                             self.norm[name_axis](trail_directions_predicted)
                         )
-                        trail_predicted_colors = [
-                            lighten_color(color, factor)
-                            for color, factor in zip(
-                                trail_predicted_colors,
-                                np.linspace(0.2, 1, len(trail_colors)),
-                            )
+                        base_rgb = self.binary_rgb_lut[name_axis][
+                            trail_directions_predicted.astype(int)
                         ]
+                        trail_predicted_colors = lighten_rgba_trail(base_rgb)
                     else:
                         # If dim_name is dummy, use a gradient color from pale green to intense green
                         trail_predicted_colors = [
@@ -2482,109 +2750,32 @@ class AnimatedPositionPlotter:
                         current_predicted_pos
                     )
                 # Keep current point red for continuous data for visibility
-
             if self.plot_stims:
-                # update stims, freezing, and ripples markers
                 for name, indices in [
                     ("stims_stars", self.stim_indices),
                     ("ripples_stars", self.ripples_indices),
                 ]:
                     if name not in self.artists[name_axis]:
                         continue
-                    try:
-                        mask = indices == frame
-                    except (TypeError, AttributeError):
-                        continue
-                    if np.any(mask):
-                        x_data = self.positions[indices[mask], 0]
-                        y_data = self.positions[indices[mask], 1]
-                        try:
-                            if (
-                                self.xypoints[name_axis][name] is None
-                                or self.xypoints[name_axis][name].size == 0
-                            ):
-                                self.xypoints[name_axis][name] = np.column_stack(
-                                    (x_data, y_data)
-                                ).reshape(-1, 2)
-                                self.xytimes[name_axis][name] = self.positionTime[frame]
-                            else:
-                                if (
-                                    x_data in self.xypoints[name_axis][name][:, 0]
-                                    and y_data in self.xypoints[name_axis][name][:, 1]
-                                ):
-                                    # skip if already exists
-                                    continue
-                                self.xypoints[name_axis][name] = np.vstack(
-                                    (
-                                        self.xypoints[name_axis][name],
-                                        np.column_stack((x_data, y_data)).reshape(
-                                            -1, 2
-                                        ),
-                                    )
-                                )
-                                self.xytimes[name_axis][name] = np.hstack(
-                                    (
-                                        self.xytimes[name_axis][name],
-                                        self.positionTime[frame],
-                                    )
-                                )
-                        except (NameError, AttributeError):
-                            self.xypoints[name_axis][name] = np.column_stack(
-                                (x_data, y_data)
-                            ).reshape(-1, 2)
-                            self.xytimes[name_axis][name] = self.positionTime[frame]
-                        # if more than max_num_stars different timepoints, keep only the last ones
-                        if (
-                            len(np.unique(self.xytimes[name_axis][name]))
-                            > self.max_num_stars
-                        ):
-                            unique_times = np.unique(self.xytimes[name_axis][name])
-                            times_to_keep = sorted(unique_times)[-5:]
-                            mask = np.isin(self.xytimes[name_axis][name], times_to_keep)
-                            self.xypoints[name_axis][name] = self.xypoints[name_axis][
-                                name
-                            ][mask]
-                            self.xytimes[name_axis][name] = self.xytimes[name_axis][
-                                name
-                            ][mask]
-                        too_long = (
-                            self.xytimes[name_axis][name]
-                            < self.positionTime[
-                                max(0, frame + 1 - self.lin_movie_duration)
-                            ]
-                        )
-                        if np.any(too_long):
-                            self.xypoints[name_axis][name] = self.xypoints[name_axis][
-                                name
-                            ][~too_long]
-                            self.xytimes[name_axis][name] = self.xytimes[name_axis][
-                                name
-                            ][~too_long]
-                        self.artists[name_axis][name].set_offsets(
-                            self.xypoints[name_axis][name]
-                        )
+                    vis = self._get_visible_event_indices(
+                        indices, frame, self.lin_movie_duration, self.max_num_stars
+                    )
+                    offsets = self.positions[vis] if len(vis) > 0 else np.empty((0, 2))
+                    self.artists[name_axis][name].set_offsets(offsets)
 
             # Update title with current frame info and direction
             if not self.be_fast:
                 if (frame + 1) % 30 == 0 or frame == self.total_frames - 1:
                     if self.binary_colors[name_axis]:
                         zone_name = "Shock Zone" if current_dir == 0 else "Safe Zone"
-                        title_text = f"Position Trajectory - Frame {frame + 1}/{self.total_frames} - {zone_name} @{_time_format_logic(float(self.positionTime[frame]))}"
+                        title_text = f"Position Trajectory - Frame {frame + 1}/{self.total_frames} - Towards {zone_name} @{_time_format_logic(float(self.positionTime[frame]))}"
                     else:
                         title_text = f"Position Trajectory - Frame {frame + 1}/{self.total_frames} @{_time_format_logic(float(self.positionTime[frame]))}"
 
                     # In analysis mode, also show position error
                     if self.predicted is not None:
-                        pos_error = np.nanmean(
-                            np.linalg.norm(
-                                self.predicted[: frame + 1]
-                                - self.positions[: frame + 1],
-                                axis=1,
-                            )
-                        )
-                        title_text = (
-                            f"Position error: {pos_error:.2f} cm | " + title_text
-                        )
+                        pos_error = self.cum_pos_error[frame]
+                        title_text = f"Position error: {pos_error:.2f} | " + title_text
                     if not self.very_simple_plot:
                         self.artists[name_axis]["pos_title"].set_text(title_text)
                     else:
@@ -2795,7 +2986,9 @@ class AnimatedPositionPlotter:
                     time = self.positionTime[frame]
                     # For freezing epochs, we need to find the row where time is in FreezeEpochs
                     xdata, ydata = [], []
-                    for idx, (start, stop) in enumerate(self.FreezeEpochs):
+                    for idx, epoch in enumerate(self.FreezeEpochs):
+                        start = epoch.start[0]
+                        stop = epoch.end[0]
                         if start > time:
                             continue
                         if time <= stop:  # current epoch
@@ -2813,9 +3006,99 @@ class AnimatedPositionPlotter:
 
         return self.flatten_artists()
 
+    def _update_summary_row(self, frame: int):
+        """Stateless update for cumulative freezing and 2D occupancy heatmaps."""
+        # 1. Freezing cumsum lines (sliding window + dynamic ylim)
+        start_idx = max(0, frame + 1 - self.freeze_window)
+        end_idx = frame + 1
+
+        t_slice = self.positionTime[start_idx:end_idx]
+        total_slice = self.freeze_cumsum_total[start_idx:end_idx]
+
+        self.artists["freeze_cumsum_total"].set_data(t_slice, total_slice)
+        if "freeze_cumsum_fast" in self.artists:
+            self.artists["freeze_cumsum_fast"].set_data(
+                t_slice, self.freeze_cumsum_fast[start_idx:end_idx]
+            )
+        if "freeze_cumsum_slow" in self.artists:
+            self.artists["freeze_cumsum_slow"].set_data(
+                t_slice, self.freeze_cumsum_slow[start_idx:end_idx]
+            )
+        self.artists["freeze_cursor"].set_xdata([self.positionTime[frame]])
+
+        # Sliding x-axis (matches linpos_movie buffer behavior)
+        t_min = t_slice[0]
+        t_max = max(
+            self.positionTime[min(end_idx + 20, self.positionTime.size - 1)],
+            self.positionTime[
+                min(start_idx + self.freeze_window // 2, self.positionTime.size - 1)
+            ],
+        )
+        pad_x = max((t_max - t_min) * 0.05, 0.01)
+        self.axes["freeze_cumsum"].set_xlim(t_min - pad_x, t_max + pad_x)
+
+        # Dynamic y-axis: starts at [0, 50%], expands smoothly up to 100%
+        cur_max = float(total_slice[-1]) if len(total_slice) > 0 else 0.0
+        y_top = min(100.0, max(self.freeze_min_ylim, cur_max * 1.15))
+        self.axes["freeze_cumsum"].set_ylim(0.0, y_top)
+
+        # 2. Cumulative 2D occupancy heatmaps (fast bincount + Gaussian smooth)
+        nb = self.summary_n_bins
+
+        def _update_heatmap(bins_arr, coords_arr, key_prefix):
+            counts = (
+                np.bincount(bins_arr[: frame + 1], minlength=nb * nb + 1)[:-1]
+                .reshape(nb, nb)
+                .astype(float)
+            )
+            smoothed = gaussian_filter(counts, sigma=self.summary_sigma)
+            masked = np.ma.masked_where(smoothed <= 1e-4, smoothed)
+            img = self.artists[f"visited_img_{key_prefix}"]
+            img.set_data(masked)
+            vmax = float(smoothed.max())
+            img.set_clim(0.0, vmax if vmax > 0 else 1.0)
+
+            if self.plot_stims:
+                for ev_key, indices in [
+                    (
+                        f"visited_stims_{key_prefix}",
+                        getattr(self, "stim_indices", None),
+                    ),
+                    (
+                        f"visited_ripples_{key_prefix}",
+                        getattr(self, "ripples_indices", None),
+                    ),
+                ]:
+                    if (
+                        ev_key not in self.artists
+                        or indices is None
+                        or len(indices) == 0
+                    ):
+                        continue
+                    i1 = np.searchsorted(indices, frame, side="right")
+                    vis = indices[:i1]
+                    if len(vis) > 0:
+                        pts = coords_arr[vis, :2]
+                        pts = pts[~np.isnan(pts).any(axis=1)]
+                        self.artists[ev_key].set_offsets(
+                            pts if len(pts) > 0 else np.empty((0, 2))
+                        )
+                    else:
+                        self.artists[ev_key].set_offsets(np.empty((0, 2)))
+
+        if frame % 5 == 0 or frame == self.total_frames - 1:
+            _update_heatmap(self._true_pos_bins, self.positions, "true")
+            if self._pred_pos_bins is not None:
+                _update_heatmap(self._pred_pos_bins, self.predicted, "pred")
+                _update_heatmap(
+                    self._pred_pos_bins_fast,
+                    self._pred_fast_coords,
+                    "pred_fast",
+                )
+
     def create_animation(
         self,
-        interval: int = 50,
+        interval: int = 1,
         repeat: bool = True,
         save_path: Optional[str] = None,
         every_n_frames: Optional[int] = None,
@@ -2850,23 +3133,10 @@ class AnimatedPositionPlotter:
             f"Creating animation with params : interval={interval}ms, repeat={repeat}, save_path={save_path}"
         )
 
-        if every_n_frames is not None:
-            print(f"Animating every {every_n_frames} frames...")
-            total_frames = self.total_frames
-            frame_indices = np.arange(0, total_frames, every_n_frames)
-            self.total_frames = len(frame_indices)
-
-            original_animate_frame = self.animate_frame
-
-            def animate_frame_wrapper(i):
-                return original_animate_frame(frame_indices[i])
-
-            self.animate_frame = animate_frame_wrapper
-
         self.animation = animation.FuncAnimation(
             fig=self.fig,
             func=self.animate_frame,
-            frames=self.total_frames,
+            frames=np.arange(0, self.total_frames, every_n_frames),
             interval=interval,
             repeat=repeat,
             init_func=self.init_animation,
@@ -2890,7 +3160,7 @@ class AnimatedPositionPlotter:
 
         return self.animation
 
-    def show(self, interval: int = 50, repeat: bool = True, block=False, **kwargs):
+    def show(self, interval: int = 1, repeat: bool = True, block=False, **kwargs):
         """
         Show the animation with Qt backend support.
 
@@ -2928,6 +3198,127 @@ class AnimatedPositionPlotter:
             ]
         )
         return deduplicated
+
+    def save_mp4_parallel(
+        self,
+        save_path: str,
+        fps: int = 20,
+        dpi: int = 120,
+        every_n_frames: int = 1,
+        n_workers: Optional[int] = None,
+        preset: str = "veryfast",
+        crf: int = 20,
+        **setup_kwargs,
+    ):
+        """
+        Render animation in parallel across CPU cores and stitch losslessly into an MP4.
+        Requires `animate_frame` to be stateless.
+        """
+        global _FORK_PLOTTER
+
+        # Close any existing interactive figure before forking to avoid Qt/GUI crashes
+        if self.fig is not None:
+            plt.close(self.fig)
+            self.fig = None
+
+        frame_indices = np.arange(0, self.total_frames, every_n_frames)
+        n_workers = n_workers or max(1, min(os.cpu_count() - 1, 8))
+        print(
+            f"Rendering {len(frame_indices)} frames in parallel using {n_workers} workers..."
+        )
+        chunks = [c for c in np.array_split(frame_indices, n_workers) if len(c) > 0]
+
+        save_path = Path(save_path)
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+
+        _FORK_PLOTTER = self
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tasks = [
+                    (
+                        i,
+                        chunk,
+                        Path(tmpdir) / f"chunk_{i:03d}.mp4",
+                        fps,
+                        dpi,
+                        setup_kwargs,
+                        preset,
+                        crf,
+                    )
+                    for i, chunk in enumerate(chunks)
+                ]
+
+                # 'fork' shares memory read-only on Linux (zero pickling overhead for DataHelper)
+                ctx = mp.get_context("fork")
+                with ctx.Pool(processes=len(tasks)) as pool:
+                    chunk_files = pool.map(_render_chunk_worker, tasks)
+
+                # Instant lossless concatenation
+                concat_list = Path(tmpdir) / "concat.txt"
+                concat_list.write_text("\n".join(f"file '{f}'" for f in chunk_files))
+
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_list),
+                        "-c",
+                        "copy",
+                        "-movflags",
+                        "+faststart",
+                        str(save_path),
+                    ],
+                    check=True,
+                    stderr=subprocess.DEVNULL,
+                )
+        finally:
+            _FORK_PLOTTER = None
+
+        print(
+            f"Saved parallel MP4 ({len(frame_indices)} frames, {len(chunks)} workers) -> {save_path}"
+        )
+
+    @staticmethod
+    def _precompute_pos_bins(coords: np.ndarray, n_bins: int) -> np.ndarray:
+        """Map (N, 2) coords in [0, 1] to flat bin indices (row=Y, col=X). Invalid/NaN -> n_bins**2."""
+        invalid_bin = n_bins * n_bins
+        flat = np.full(len(coords), invalid_bin, dtype=np.int32)
+        valid = ~np.isnan(coords).any(axis=1)
+        if np.any(valid):
+            bx = np.clip((coords[valid, 0] * n_bins).astype(np.int32), 0, n_bins - 1)
+            by = np.clip((coords[valid, 1] * n_bins).astype(np.int32), 0, n_bins - 1)
+            flat[valid] = by * n_bins + bx
+        return flat
+
+    def _get_mov_epochs_mask(self) -> Optional[np.ndarray]:
+        """Return a full-length (N,) boolean mask for MovEpochs (True = moving)."""
+        raw_mask = None
+        if (
+            hasattr(self, "optional_predicted_dim")
+            and self.optional_predicted_dim is not None
+        ):
+            raw_mask = self.optional_predicted_dim[self.totMask][
+                self.true_valid_indices
+            ]
+        elif self.speed_mask is not None:
+            raw_mask = self.speed_mask
+        elif "speedFilter" in self.data_helper.fullBehavior.get("Times", {}):
+            sf = np.asarray(self.data_helper.fullBehavior["Times"]["speedFilter"])
+            if self.posIndex is not None and len(sf) > np.max(self.posIndex):
+                raw_mask = sf[self.posIndex]
+            elif len(sf) == len(self.totMask):
+                raw_mask = sf[self.totMask][self.true_valid_indices]
+
+        if raw_mask is None:
+            return None
+
+        # Explicitly cast to bool (treats 1/True as True, 0/False/NaN as False)
+        return np.asarray(raw_mask, dtype=float) > 0
 
 
 class ModelPerformanceVisualizer:
@@ -3862,6 +4253,24 @@ def lighten_color(color, amount=0.5):
     return crgb
 
 
+def lighten_rgba_trail(
+    base_rgb: np.ndarray, min_amount: float = 0.2, min_alpha: float = 0.4
+) -> np.ndarray:
+    """
+    Vectorized trail lightening + alpha fade.
+    base_rgb: shape (N, 3) float array in [0, 1].
+    Returns: shape (N, 4) RGBA array.
+    """
+    base_rgb = np.asarray(base_rgb, dtype=np.float32)
+    n = len(base_rgb)
+    if n == 0:
+        return np.empty((0, 4))
+    amounts = np.linspace(min_amount, 1.0, n)[:, None]
+    alphas = np.linspace(min_alpha, 1.0, n)[:, None]
+    rgb = np.clip(1.0 - amounts * (1.0 - base_rgb), 0.0, 1.0)
+    return np.hstack([rgb, alphas])
+
+
 # Helper function for circular statistics
 def circular_mean_error(pred_angles, true_angles):
     """Calculate circular mean error in radians"""
@@ -4035,6 +4444,8 @@ def create_polar_colorbar(
 # --- [Helper to plot Horizontal KDE] ---
 def plot_horizontal_kde(ax, data, color, label, alpha=0.3, fill=True):
     """Calculates and plots a horizontal KDE."""
+    data = np.asarray(data, dtype=np.float64).ravel()
+    data = data[np.isfinite(data)]  # Remove NaNs
     if len(data) < 2 or np.std(data) == 0:
         return  # Cannot compute KDE on singular or empty data
 
@@ -4243,3 +4654,69 @@ def connect_points(ax, df, x_col, y_col, hue_col, id_col, x_order):
                 linestyle="-",
                 zorder=1,  # Put lines behind the stripplot markers (zorder=2+)
             )
+
+
+def _render_chunk_worker(args):
+    chunk_idx, frame_indices, tmp_chunk_path, fps, dpi, setup_kwargs, preset, crf = args
+
+    # Force headless Agg backend inside worker
+    matplotlib.use("Agg", force=True)
+    plotter = _FORK_PLOTTER
+    plotter.fig = None
+    plotter.axes = {}
+    plotter.artists = {}
+    plotter.axes_names = []
+
+    plotter.setup_plot(**setup_kwargs)
+    plotter.init_animation()
+    plotter.fig.set_dpi(dpi)
+    plotter.fig.canvas.draw()
+
+    width, height = plotter.fig.canvas.get_width_height()
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-an",
+        "-vcodec",
+        "libx264",
+        "-preset",
+        preset,
+        "-crf",
+        str(crf),
+        "-pix_fmt",
+        "yuv420p",
+        # Ensures even dimensions required by yuv420p
+        "-vf",
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        "-threads",
+        "2",
+        str(tmp_chunk_path),
+    ]
+
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for frame in frame_indices:
+            plotter.animate_frame(int(frame))
+            plotter.fig.canvas.draw()
+            proc.stdin.write(plotter.fig.canvas.buffer_rgba())
+    finally:
+        proc.stdin.close()
+        ret = proc.wait()
+        plt.close(plotter.fig)
+
+    if ret != 0:
+        raise RuntimeError(f"ffmpeg failed on chunk {chunk_idx} with exit code {ret}")
+    return str(tmp_chunk_path)

@@ -4046,6 +4046,7 @@ name = "neuroencoders"
 source = { editable = "." }
 dependencies = [
     { name = "bokeh" },
+    { name = "certifi" },
     { name = "cmcrameri" },
     { name = "denseweight" },
     { name = "dill" },
@@ -4196,6 +4197,7 @@ dev = [
 requires-dist = [
     { name = "bokeh", specifier = ">=3.7.3" },
     { name = "bokeh", marker = "extra == 'dev'", specifier = ">=3.8.1" },
+    { name = "certifi", specifier = ">=2026.5.20" },
     { name = "cmcrameri", specifier = ">=1.9" },
     { name = "cucim-cu12", marker = "extra == 'gpu'", specifier = ">=25.10" },
     { name = "cudf-cu12", marker = "extra == 'gpu'", specifier = ">=25.10" },

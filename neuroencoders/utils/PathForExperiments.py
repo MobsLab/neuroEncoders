@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import re
 import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -9,6 +10,13 @@ import numpy as np
 import scipy.io
 
 from neuroencoders.utils.wrappers import clean_mat_structure
+
+
+def _extract_exp_index(path: str) -> float:
+    """Return integer exp_index if path basename ends with 'exp<digits>', else np.nan."""
+    basename = os.path.basename(os.path.normpath(path))
+    match = re.search(r"exp(\d+)$", basename, re.IGNORECASE)
+    return int(match.group(1)) if match else np.nan
 
 
 def path_for_experiments(
@@ -51,6 +59,8 @@ def path_for_experiments(
      |                  |  M1182_MFB         |  M1168_PAG             |                 |             |
      |                  |                    |  M1117_PAG             |                 |             |
      |                  |                    |  M912_PAG              |                 |             |
+     |                  |                    |  M1230_PAG1            |                 |             |
+     |                  |                    |  M1230_PAG2            |                 |             |
      -----------------------------------------------------------------------------------------------
 
     Exemple:
@@ -113,6 +123,8 @@ def path_for_experiments(
         "M1168_PAG",
         "M1117_PAG",
         "M912_PAG",
+        "M1230_PAG1",
+        "M1230_PAG2",
     ]
     Reversal_keys = ["m1199_reversal", "m994_reversal"]
     Known_keys = ["m1336_known", "m1230_Known", "m1334_known"]
@@ -144,6 +156,8 @@ def path_for_experiments(
         "m1162_PAG": f"neuroencoders_1021/_work/M1162_PAG/{training_name}",
         "m1230_Known": f"neuroencoders_1021/_work/M1230_Known/{training_name}",
         "m1230_Novel": f"neuroencoders_1021/_work/M1230_Novel/{training_name}",
+        "M1230_PAG1": f"neuroencoders_1021/_work/M1230_PAG/exp1/{training_name}",
+        "M1230_PAG2": f"neuroencoders_1021/_work/M1230_PAG/exp2/{training_name}",
         "m905_pag": f"neuroencoders_1021/_work/M905_PAG/{training_name}",
         "M1334MFB": f"neuroencoders_1021/_work/M1334_MFB/{training_name}",
         "M1317MFB": f"neuroencoders_1021/_work/M1317MFB/{training_name}",
@@ -184,6 +198,8 @@ def path_for_experiments(
         "m1162_PAG": "/media/nas5/ProjetERC2/Mouse-K162/20210121/_Concatenated/",
         "m1230_Known": "/media/nas6/ProjetERC1/Known/M1230/",
         "m1230_Novel": "/media/nas6/ProjetERC1/Novel/M1230/",
+        "M1230_PAG1": "/media/nas7/ProjetERC2/Mouse-K230/20210927/_Concatenated",
+        "M1230_PAG2": "/media/nas7/ProjetERC2/Mouse-K230/20211004/_Concatenated",
         "m905_pag": "/media/nas5/ProjetERC2/Mouse-905/20190404/PAGExp/_Concatenated/",
         "M1334MFB": "/media/nas7/ProjetERC1/StimMFBWake/M1334/",
         "M1317MFB": "/media/nas7/ProjetERC1/StimMFBWake/M1317/1/",
@@ -244,6 +260,7 @@ def path_for_experiments(
         "additional_paths": [],  # For experiments with multiple sessions
         "results": [],
         "expe_info": [],
+        "exp_index": [],
         "manipe": [],
         "name": [],
         "group": [],
@@ -275,12 +292,14 @@ def path_for_experiments(
         additional_paths: Optional[List[str]] = None,
         results_path: Optional[str] = None,
         network_path: Optional[str] = None,
+        exp_index: Any = np.nan,
     ):
         """Helper function to add an experiment to the Dir structure"""
         Dir["path"].append(main_path)
         Dir["additional_paths"].append(additional_paths or [])
         Dir["results"].append(results_path or "")
         Dir["network_path"].append(network_path or "")
+        Dir["exp_index"].append(exp_index)
 
         # Load ExpeInfo from main path
         expe_info = load_expe_info(main_path)
@@ -299,7 +318,11 @@ def path_for_experiments(
                 try:
                     if use_real:
                         current_path = results_path
-                        add_experiment(current_path, results_path=results_path)
+                        add_experiment(
+                            current_path,
+                            results_path=results_path,
+                            exp_index=_extract_exp_index(results_path),
+                        )
                     else:
                         current_path = os.path.dirname(results_path)
                         full_current_path = os.path.join(pathdir, current_path)
@@ -309,6 +332,7 @@ def path_for_experiments(
                             full_current_path,
                             results_path=full_results_path,
                             network_path=full_network_path,
+                            exp_index=_extract_exp_index(full_current_path),
                         )
 
                 except Exception as e:
@@ -579,9 +603,12 @@ def path_for_experiments(
         ]
         selected_numbers = [get_digits(key) for key in Dir_sub["name"]]
 
-        for i, (name, manipe) in enumerate(zip(Dir["name"], Dir["manipe"])):
-            # scrap number from name
+        orig_len = len(Dir["path"])
+        for i in range(orig_len):
+            name = Dir["name"][i]
+            manipe = Dir["manipe"][i]
             number_curr = int("".join(filter(str.isdigit, name)))
+
             if number_curr in selected_numbers:
                 sub_index = np.where(np.array(selected_numbers) == number_curr)[0]
                 # also check that manipe is the same
@@ -594,39 +621,76 @@ def path_for_experiments(
                 )[0]
                 # there should be only one match
                 matching_idx = sub_index[sub_manipe]
+
                 if len(matching_idx) == 1:
                     final_idx = matching_idx[0]
                     Dir["path"][i] = Dir_sub["path"][final_idx]
                     Dir["network_path"][i] = Dir_sub["network_path"][final_idx]
                     Dir["results"][i] = Dir_sub["results"][final_idx]
+                    Dir["exp_index"][i] = _extract_exp_index(Dir_sub["path"][final_idx])
                 elif len(matching_idx) > 1:
-                    try:
-                        all_selected_network_path = [
-                            Path(path).expanduser().resolve()
-                            for path in Dir_sub["network_path"]
-                        ]
-                        curr_net_path = Path(Dir["path"][i]).expanduser().resolve()
-                        if curr_net_path in all_selected_network_path:
-                            final_idx = all_selected_network_path.index(curr_net_path)
-                            Dir["path"][i] = Dir_sub["path"][final_idx]
-                            Dir["network_path"][i] = Dir_sub["network_path"][final_idx]
-                            Dir["results"][i] = Dir_sub["results"][final_idx]
-                        else:
-                            raise ValueError(
-                                f"Warning: Multiple matches found for {name} with manipe {manipe}, but none of the network paths match the current path. Please check the selected keys."
-                            )
+                    matched_exp_indices = [
+                        _extract_exp_index(Dir_sub["path"][idx]) for idx in matching_idx
+                    ]
+                    if all(not np.isnan(idx) for idx in matched_exp_indices):
+                        first_idx = matching_idx[0]
+                        orig_additional_paths = Dir["additional_paths"][i]
+                        Dir["path"][i] = Dir_sub["path"][first_idx]
+                        Dir["network_path"][i] = Dir_sub["network_path"][first_idx]
+                        Dir["results"][i] = Dir_sub["results"][first_idx]
+                        Dir["exp_index"][i] = matched_exp_indices[0]
+                        Dir["additional_paths"][i] = []
 
-                        warnings.warn(
-                            f"Multiple matches found for {name} with manipe {manipe}. Please check the selected keys because we had to take {Dir['path'][i]}."
-                        )
-                        warnings.warn(
-                            f"we could have taken {[Dir_sub['path'][idx] for idx in matching_idx if idx != final_idx]} instead"
-                        )
-                    except Exception as e:
-                        print(f"Error accessing network paths: {e}")
-                        raise ValueError(
-                            f"Warning: Multiple matches found for {name}: {[Dir_sub['path'][final_idx] for final_idx in matching_idx]}"
-                        )
+                        for m_idx, exp_idx in zip(
+                            matching_idx[1:], matched_exp_indices[1:]
+                        ):
+                            Dir["path"].append(Dir_sub["path"][m_idx])
+                            Dir["additional_paths"].append([])
+                            Dir["results"].append(Dir_sub["results"][m_idx])
+                            Dir["network_path"].append(Dir_sub["network_path"][m_idx])
+                            Dir["expe_info"].append(Dir_sub["expe_info"][m_idx])
+                            Dir["manipe"].append(manipe)
+                            Dir["name"].append(name)
+                            Dir["exp_index"].append(exp_idx)
+
+                            if isinstance(Dir["group"], dict):
+                                for group_key in Dir["group"].keys():
+                                    Dir["group"][group_key].append(None)
+                    else:
+                        try:
+                            all_selected_network_path = [
+                                Path(path).expanduser().resolve()
+                                for path in Dir_sub["network_path"]
+                            ]
+                            curr_net_path = Path(Dir["path"][i]).expanduser().resolve()
+                            if curr_net_path in all_selected_network_path:
+                                final_idx = all_selected_network_path.index(
+                                    curr_net_path
+                                )
+                                Dir["path"][i] = Dir_sub["path"][final_idx]
+                                Dir["network_path"][i] = Dir_sub["network_path"][
+                                    final_idx
+                                ]
+                                Dir["results"][i] = Dir_sub["results"][final_idx]
+                                Dir["exp_index"][i] = _extract_exp_index(
+                                    Dir_sub["path"][final_idx]
+                                )
+                            else:
+                                raise ValueError(
+                                    f"Warning: Multiple matches found for {name} with manipe {manipe}, but none of the network paths match the current path. Please check the selected keys."
+                                )
+
+                            warnings.warn(
+                                f"Multiple matches found for {name} with manipe {manipe}. Please check the selected keys because we had to take {Dir['path'][i]}."
+                            )
+                            warnings.warn(
+                                f"we could have taken {[Dir_sub['path'][idx] for idx in matching_idx if idx != final_idx]} instead"
+                            )
+                        except Exception as e:
+                            print(f"Error accessing network paths: {e}")
+                            raise ValueError(
+                                f"Warning: Multiple matches found for {name}: {[Dir_sub['path'][final_idx] for final_idx in matching_idx]}"
+                            )
 
     return Dir
 

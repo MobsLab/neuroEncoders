@@ -1,21 +1,21 @@
 using Pkg
 Pkg.activate(".")
-using CSV
-using MAT
-using HDF5
-using LightXML
-using Mmap
-using Distributions
-using Interpolations
-using DataFrames
-using TFRecord
-using Distributed
-using Dates
-using Printf
 using Base.Threads
-using LinearAlgebra
-using CodecZlib
 using BufferedStreams
+using CSV
+using CodecZlib
+using DataFrames
+using Dates
+using Distributed
+using Distributions
+using HDF5
+using Interpolations
+using LightXML
+using LinearAlgebra
+using MAT
+using Mmap
+using Printf
+using TFRecord
 
 # Read parameters from command line arguments
 xmlPath = ARGS[2]
@@ -138,7 +138,6 @@ function extract_spike_parallel_safe(xmlPath, datPath, behavePath, fileName, thr
     if !isempty(sleepPeriods)
         sleepPeriods = reshape(sleepPeriods, (size(sleepPeriods, 2), 1))
     end
-    maxpos = maximum(positions)
 
     # Interpolator
     nodes = (position_time[:, 1],)
@@ -376,6 +375,9 @@ function extract_spike_parallel_safe(xmlPath, datPath, behavePath, fileName, thr
                     idx_dat = [Int(s.spike_id - 1) for s in window_sub]
                     grp_ids = [Int(s.group - 1) for s in window_sub]
 
+                    MAX_TIME_TOLERANCE = 0.1 # above which we consider the spike to be outside the behavior time range and assign it to a new "nan" position category
+                    is_tracking_gap = pos_id_last > 0 && abs(mean_time - position_time[pos_id_last, 1]) > MAX_TIME_TOLERANCE
+
                     if pos_id_last == -2
                         feat = Dict(
                             "pos_index" => [-2],
@@ -386,10 +388,21 @@ function extract_spike_parallel_safe(xmlPath, datPath, behavePath, fileName, thr
                             "time_behavior" => Float32[position_time[1, 1]],
                             "indexInDat" => idx_dat
                         )
+                    elseif is_tracking_gap
+                        # It's a gap! Keep the metadata but inject NaNs for the position
+                        feat = Dict(
+                            "pos_index" => [pos_id_last - 1],
+                            "pos" => fill(NaN32, size(positions, 2)), # Forces NaN
+                            "length" => [lastindex - startindex],
+                            "groups" => grp_ids,
+                            "time" => [Float32(mean_time)],
+                            "time_behavior" => Float32[position_time[pos_id_last, 1]],
+                            "indexInDat" => idx_dat
+                        )
                     else
                         feat = Dict(
                             "pos_index" => [pos_id_last - 1],
-                            "pos" => Float32.(positions[pos_id_last, :] / maxpos),
+                            "pos" => Float32.(positions[pos_id_last, :]),
                             "length" => [lastindex - startindex],
                             "groups" => grp_ids,
                             "time" => [Float32(mean_time)],

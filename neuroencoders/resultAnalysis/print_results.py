@@ -424,7 +424,7 @@ def print_results(
         np.nanmax(qControl) == 0 and avoid_zero
     ) and not skip_fig_interror:
         qControl = qControltmp
-        thresh, selection = fig_interror(
+        new_thresh, new_selection = fig_interror(
             pos=pos,
             Error=error,
             q_control=qControl,
@@ -440,7 +440,12 @@ def print_results(
             timeStepsPred=timeStepsPred,
             **kwargs,
         )
-        thresh, selection = fig_interror(
+        if new_thresh is not None:
+            thresh = new_thresh
+        if new_selection is not None:
+            selection = new_selection
+
+        new_thresh, new_selection = fig_interror(
             pos=inferring,
             Error=error,
             q_control=qControl,
@@ -456,6 +461,10 @@ def print_results(
             timeStepsPred=timeStepsPred,
             **kwargs,
         )
+        if new_thresh is not None:
+            thresh = new_thresh
+        if new_selection is not None:
+            selection = new_selection
     else:
         warnings.warn("qControl is all zeros, not plotting the interactive figure")
     dimOutputs = [dimOutput]
@@ -486,7 +495,7 @@ def print_results(
                 raise ValueError(
                     "l_function is None, if you want 1D plot with training_data, you should provide a l_function to convert the 2D data to 1D"
                 )
-        thresh, selection = fig_interror(
+        new_thresh, new_selection = fig_interror(
             pos=lpos,
             Error=lError,
             q_control=qControl,
@@ -502,7 +511,12 @@ def print_results(
             timeStepsPred=timeStepsPred,
             **kwargs,
         )
-        thresh, selection = fig_interror(
+        if new_thresh is not None:
+            thresh = new_thresh
+        if new_selection is not None:
+            selection = new_selection
+
+        new_thresh, new_selection = fig_interror(
             pos=linferring,
             Error=lError,
             q_control=qControl,
@@ -518,6 +532,10 @@ def print_results(
             timeStepsPred=timeStepsPred,
             **kwargs,
         )
+        if new_thresh is not None:
+            thresh = new_thresh
+        if new_selection is not None:
+            selection = new_selection
         overview_fig(
             pos=lpos,
             inferring=linferring,
@@ -602,6 +620,18 @@ def overview_fig(
             "timeStepsPred should be provided in kwargs, it is mandatory for plotting the overview figure. Otherwise you need to implement the range(pos.shape[0]) as timeStepsPred."
         )
     useSpeedMask = kwargs.get("useSpeedMask", False)
+
+    if selection is None:
+        selection = np.zeros(pos.shape[0], dtype=bool)
+    else:
+        selection = np.asarray(selection)
+        if selection.size == 0 or selection.dtype == object:
+            selection = np.zeros(pos.shape[0], dtype=bool)
+        elif selection.dtype != bool:
+            idx = selection.astype(np.intp)
+            bool_sel = np.zeros(pos.shape[0], dtype=bool)
+            bool_sel[idx] = True
+            selection = bool_sel
 
     # WARN: sorting by posIndex induces instabilities in the plots - should be fixed later
     if kwargs.get("sort_indexs", False):
@@ -785,10 +815,13 @@ def overview_fig(
         ax_y_time.grid(True, alpha=0.3)
 
         # Error analysis plots
+        valid_gt_mask = ~np.isnan(pos[selection, 0])
+        valid_inferring = inferring[selection][valid_gt_mask]
+        valid_pos = pos[selection][valid_gt_mask]
         ax_pos_error = plt.subplot2grid((3, 4), (2, 0))
         pos_error = np.sqrt(
-            (inferring[selection, 0] - pos[selection, 0]) ** 2
-            + (inferring[selection, 1] - pos[selection, 1]) ** 2
+            (valid_inferring[:, 0] - valid_pos[:, 0]) ** 2
+            + (valid_inferring[:, 1] - valid_pos[:, 1]) ** 2
         )
         ax_pos_error.hist(pos_error, bins=30, alpha=0.7, color="purple")
         ax_pos_error.set_xlabel("Position Error")
@@ -797,9 +830,7 @@ def overview_fig(
         ax_pos_error.grid(True, alpha=0.3)
 
         ax_dir_error = plt.subplot2grid((3, 4), (2, 1))
-        dir_error = np.abs(
-            circular_mean_error(inferring[selection, 2], pos[selection, 2])
-        )
+        dir_error = np.abs(circular_mean_error(valid_inferring[:, 2], valid_pos[:, 2]))
         ax_dir_error.hist(dir_error, bins=30, alpha=0.7, color="orange")
         ax_dir_error.set_xlabel("Head Direction Error (radians)")
         ax_dir_error.set_ylabel("Frequency")
@@ -807,7 +838,7 @@ def overview_fig(
         ax_dir_error.grid(True, alpha=0.3)
 
         ax_dist_error = plt.subplot2grid((3, 4), (2, 2))
-        dist_error = np.abs(inferring[selection, 3] - pos[selection, 3])
+        dist_error = np.abs(valid_inferring[:, 3] - valid_pos[:, 3])
         ax_dist_error.hist(dist_error, bins=30, alpha=0.7, color="green")
         ax_dist_error.set_xlabel("Distance Error")
         ax_dist_error.set_ylabel("Frequency")
@@ -1045,7 +1076,11 @@ def overview_fig(
                         # 3. True Distribution (Overall)
                         plot_horizontal_kde(
                             ax2,
-                            pos_to_show_on_histograms[speedMask_on_histograms, dim],
+                            pos_to_show_on_histograms[
+                                np.isfinite(pos_to_show_on_histograms).all(axis=1)
+                                & speedMask_on_histograms,
+                                dim,
+                            ],
                             color="xkcd:pale purple",
                             label=f"true {dim_names[dim]} ({shown})",
                             alpha=0.1,
@@ -1063,7 +1098,7 @@ def overview_fig(
                         # 2. True Distribution (Selection/Test)
                         plot_horizontal_kde(
                             ax2,
-                            pos[selection, dim],
+                            pos[selection & np.isfinite(pos).any(axis=1), dim],
                             color="#B45C1F",
                             label=f"true {dim_names[dim]} (selection)",
                             alpha=0.5,
@@ -1080,7 +1115,7 @@ def overview_fig(
                             density=True,
                         )
                         ax2.hist(
-                            pos[selection, dim],
+                            pos[selection & np.isfinite(pos).all(axis=1), dim],
                             bins=50,
                             color="xkcd:pink",
                             alpha=0.5,
@@ -1282,7 +1317,11 @@ def overview_fig(
                     # 3. True (Overall)
                     plot_horizontal_kde(
                         ax3,
-                        pos_to_show_on_histograms[speedMask_on_histograms, 0],
+                        pos_to_show_on_histograms[
+                            speedMask_on_histograms
+                            & np.isfinite(pos_to_show_on_histograms).all(axis=1),
+                            0,
+                        ],
                         color="xkcd:pale purple",
                         label=f"true {dim_names[2]} ({shown})",
                         alpha=0.1,
@@ -1301,7 +1340,7 @@ def overview_fig(
                     # 2. True (Selection)
                     plot_horizontal_kde(
                         ax3,
-                        pos[selection, 0],
+                        pos[selection & np.isfinite(pos).all(axis=1), 0],
                         color="#B45C1F",
                         label=f"true {dim_names[2]} (selection)",
                         fill=False,
@@ -1528,7 +1567,10 @@ def overview_fig(
                 # 3. True (Overall)
                 plot_horizontal_kde(
                     ax3,
-                    pos_to_show_on_histograms[speedMask_on_histograms],
+                    pos_to_show_on_histograms[
+                        speedMask_on_histograms
+                        & np.isfinite(pos_to_show_on_histograms),
+                    ],
                     color="xkcd:pale purple",
                     label=f"true {dim_names[2]} ({shown})",
                     alpha=0.1,
@@ -1547,7 +1589,7 @@ def overview_fig(
                 # 2. True (Selection)
                 plot_horizontal_kde(
                     ax3,
-                    pos[selection],
+                    pos[selection & np.isfinite(pos)],
                     color="#B45C1F",
                     label=f"true {dim_names[2]} (selection)",
                     fill=False,

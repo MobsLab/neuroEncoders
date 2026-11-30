@@ -1,9 +1,9 @@
-# Load True
 import contextlib
 import gc
 import io
 import logging
 import os
+import re
 import warnings
 from typing import Any, Dict, List, Optional, Tuple, TypeAlias
 
@@ -21,6 +21,7 @@ import os
 import keras
 import keras.utils as keras_utils
 import psutil
+import wandb
 from denseweight import DenseWeight
 from keras import ops as kops
 from pykeops.numpy import LazyTensor as LazyTensor_np
@@ -28,7 +29,6 @@ from scipy.ndimage import gaussian_filter
 from sklearn.linear_model import Ridge
 from sklearn.metrics import r2_score
 
-import wandb
 from neuroencoders.utils.global_classes import (
     DEFAULT_GRIDSIZE,
     Params,
@@ -505,7 +505,7 @@ class UnMaskingLayer(tf.keras.layers.Layer):
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.supports_masking = False
+        self.supports_masking = True
 
     def call(self, inputs, mask=None):
         return tf.identity(inputs)  # just pass through the features, ignore the mask
@@ -851,11 +851,12 @@ class SpikeNet1D(tf.keras.layers.Layer):
         device: str = "/cpu:0",
         nFeatures=64,
         number="",
-        dropout_rate=0.2,
+        dropout_rate=0.05,
+        weight_decay=0.0,
         batch_normalization=False,
         apply_input_normalization=False,
-        normalize_peak_amplitude=True,
-        apply_l2_norm=True,
+        normalize_peak_amplitude=False,
+        apply_l2_norm=False,
         **kwargs,
     ):
         name = kwargs.pop("name", "spikeNet1D{}".format(number))
@@ -874,6 +875,13 @@ class SpikeNet1D(tf.keras.layers.Layer):
         self.apply_input_normalization = apply_input_normalization
         self.normalize_peak_amplitude = normalize_peak_amplitude
         self.apply_l2_norm = apply_l2_norm
+        self.weight_decay = weight_decay
+
+        kernel_regularizer = (
+            tf.keras.regularizers.l2(self.weight_decay)
+            if self.weight_decay > 0
+            else None
+        )
         print(
             f"SpikeNet1D initialized with nChannels={nChannels}, nFeatures={nFeatures}, device={device}, number={number}, dropout_rate={dropout_rate}, batch_normalization={batch_normalization}, apply_input_normalization={apply_input_normalization}, normalize_peak_amplitude={normalize_peak_amplitude}, apply_l2_norm={apply_l2_norm}"
         )
@@ -926,9 +934,17 @@ class SpikeNet1D(tf.keras.layers.Layer):
             self.dropout = tf.keras.layers.Dropout(dropout_rate)
             self.flatten = tf.keras.layers.Flatten()
             # Input to dense will be (6 channels * 64 features) = 384
-            self.dense_fusion = tf.keras.layers.Dense(nFeatures * 2, activation="relu")
+            self.dense_fusion = tf.keras.layers.Dense(
+                nFeatures * 2,
+                activation="relu",
+                name=f"dense_fusion_{number}",
+                kernel_regularizer=kernel_regularizer,
+            )
             self.dense_out = tf.keras.layers.Dense(
-                nFeatures, activation=None, name=f"outputCNN{number}"
+                nFeatures,
+                activation=None,
+                name=f"outputCNN{number}",
+                kernel_regularizer=kernel_regularizer,
             )
 
     def call(self, x, mask=None, training=False):
@@ -1034,6 +1050,8 @@ class SpikeNet1D(tf.keras.layers.Layer):
                 "apply_input_normalization": self.apply_input_normalization,
                 "normalize_peak_amplitude": self.normalize_peak_amplitude,
                 "apply_l2_norm": self.apply_l2_norm,
+                "dropout_rate": self.dropout.rate,
+                "weight_decay": self.weight_decay,
             }
         )
         return config
@@ -1052,6 +1070,8 @@ class SpikeNet1D(tf.keras.layers.Layer):
         reduce_dense = config.get("reduce_dense", False)
         no_cnn = config.get("no_cnn", False)
         apply_input_normalization = config.get("apply_input_normalization", True)
+        dropout_rate = config.get("dropout_rate", 0.2)
+        weight_decay = config.get("weight_decay", 0.0)
         return cls(
             nChannels=nChannels,
             device=device,
@@ -1062,6 +1082,10 @@ class SpikeNet1D(tf.keras.layers.Layer):
             no_cnn=no_cnn,
             nConvChannels=config.get("nConvChannels", 64),
             apply_input_normalization=apply_input_normalization,
+            normalize_peak_amplitude=config.get("normalize_peak_amplitude", False),
+            apply_l2_norm=config.get("apply_l2_norm", True),
+            dropout_rate=dropout_rate,
+            weight_decay=weight_decay,
         )
 
     def build(self, input_shape):
@@ -1123,6 +1147,86 @@ class SpikeNet1D(tf.keras.layers.Layer):
         return (input_shape[0], self.nFeatures)
 
 
+@keras.saving.register_keras_serializable(package="neuroencoders")
+class MaskedBatchNorm1D(tf.keras.layers.Layer):
+    """XLA-safe BatchNorm computing batch & moving stats over valid (non-padded) spikes only."""
+
+    def __init__(self, momentum: float = 0.99, epsilon: float = 1e-5, **kwargs):
+        super().__init__(**kwargs)
+        self.momentum = float(momentum)
+        self.epsilon = float(epsilon)
+        self.supports_masking = True
+
+    def build(self, input_shape):
+        if self.built:
+            return
+        dim = int(input_shape[-1])
+        self.gamma = self.add_weight(
+            name="gamma",
+            shape=(dim,),
+            initializer="ones",
+            trainable=True,
+            dtype=tf.float32,
+        )
+        self.beta = self.add_weight(
+            name="beta",
+            shape=(dim,),
+            initializer="zeros",
+            trainable=True,
+            dtype=tf.float32,
+        )
+        self.moving_mean = self.add_weight(
+            name="moving_mean",
+            shape=(dim,),
+            initializer="zeros",
+            trainable=False,
+            dtype=tf.float32,
+        )
+        self.moving_variance = self.add_weight(
+            name="moving_variance",
+            shape=(dim,),
+            initializer="ones",
+            trainable=False,
+            dtype=tf.float32,
+        )
+        super().build(input_shape)
+
+    def call(self, inputs, mask=None, training=False):
+        orig_dtype = inputs.dtype
+        x = tf.cast(inputs, tf.float32)
+        if mask is not None:
+            m = tf.cast(tf.reshape(mask, [-1, 1]), tf.float32)
+        else:
+            m = tf.cast(
+                tf.reduce_any(tf.not_equal(x, 0.0), axis=-1, keepdims=True), tf.float32
+            )
+        count = tf.maximum(tf.reduce_sum(m), 1.0)
+
+        if training:
+            mean = tf.reduce_sum(x * m, axis=0) / count
+            var = tf.reduce_sum(tf.square((x - mean) * m), axis=0) / count
+            mom = tf.cast(self.momentum, tf.float32)
+            self.moving_mean.assign(
+                mom * tf.cast(self.moving_mean, tf.float32) + (1.0 - mom) * mean
+            )
+            self.moving_variance.assign(
+                mom * tf.cast(self.moving_variance, tf.float32) + (1.0 - mom) * var
+            )
+        else:
+            mean = tf.cast(self.moving_mean, tf.float32)
+            var = tf.cast(self.moving_variance, tf.float32)
+
+        x_norm = (x - mean) * tf.math.rsqrt(var + self.epsilon)
+        out = x_norm * tf.cast(self.gamma, tf.float32) + tf.cast(self.beta, tf.float32)
+        out = tf.where(m > 0.5, out, tf.zeros_like(out))
+        return tf.cast(out, orig_dtype)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"momentum": self.momentum, "epsilon": self.epsilon})
+        return config
+
+
 SpikeNet: TypeAlias = SpikeNet1D | SpikeNet2D
 
 
@@ -1137,6 +1241,7 @@ class SpikeEncoder(tf.keras.layers.Layer):
         conv_dim: int,
         **kwargs,
     ):
+        self.deviceName = kwargs.pop("deviceName", "/cpu:0")
         super().__init__(**kwargs)
         self.spikeNets = spikeNets
         if not isinstance(self.spikeNets, list):
@@ -1146,6 +1251,38 @@ class SpikeEncoder(tf.keras.layers.Layer):
         self.max_nb_spikes = max_nb_spikes
         self.max_spikes_per_group = max_spikes_per_group
         self.conv_dim = conv_dim
+
+        self.amp_projs = [
+            tf.keras.layers.Dense(
+                self.params.nFeatures, use_bias=False, name=f"spike_amp_proj_{g}"
+            )
+            for g in range(len(self.spikeNets))
+        ]
+        self.pre_vq_bn = [
+            MaskedBatchNorm1D(momentum=0.99, epsilon=1e-5, name=f"pre_vq_bn_{g}")
+            for g in range(len(self.spikeNets))
+        ]
+
+        self.vq_layers = []
+        if getattr(self.params, "use_vq_bottleneck", False):
+            num_embeddings = getattr(self.params, "vq_num_embeddings", 64)
+            print(
+                f"Using {num_embeddings}-word Vector Quantization bottleneck in SpikeEncoder for the {len(self.spikeNets)} groups."
+            )
+            for g in range(len(self.spikeNets)):
+                self.vq_layers.append(
+                    VectorQuantizer(
+                        num_embeddings=num_embeddings,
+                        embedding_dim=self.params.nFeatures,
+                        commitment_cost=0.15,
+                        decay=0.99,
+                        name=f"vq_bottleneck_group_{g}",
+                        device=self.deviceName,
+                        variational=False,
+                    )
+                )
+
+        self.unit_norm = tf.keras.layers.UnitNormalization(axis=-1, name="unit_norm")
         self.supports_masking = True
 
     def call(self, inputs, mask=None, training=False):
@@ -1161,22 +1298,33 @@ class SpikeEncoder(tf.keras.layers.Layer):
             max_spikes = self.max_spikes_per_group
             n_ch = self.params.nChannelsPerGroup[g]
 
-            # Reshape to 3D for Conv: (Batch*MaxSpks, Channels, Time)
-            x = tf.reshape(group_input, [-1, n_ch, 32])
-            x = tf.cast(x, dtype)  # Ensure correct dtype for the spikeNet
+            # Preserve pipeline-normalized amplitude (do NOT divide by per-spike RMS)
+            x_f32 = tf.cast(tf.reshape(group_input, [-1, n_ch, 32]), tf.float32)
+            is_valid_spike = tf.reduce_any(
+                tf.not_equal(x_f32, 0.0), axis=[-2, -1], keepdims=True
+            )
+            x = tf.cast(tf.where(is_valid_spike, x_f32, 0.0), dtype)
 
-            # When we reshape x to (Batch * MaxSpks, Channels, Time)
-            # We MUST reshape mask to (Batch * MaxSpks, 1)
-            folded_mask = None
-            if group_mask is not None:
-                # Keep folded mask rank-1 so downstream dense output masking in
-                # SpikeNet broadcasts to (N, 1) rather than introducing a 3rd axis.
-                folded_mask = tf.reshape(group_mask, [-1])
+            ch_rms = tf.sqrt(tf.reduce_mean(tf.square(x_f32), axis=-1) + 1e-8)
+            log_amp = tf.cast(tf.math.log1p(ch_rms), dtype)
 
-            # Forward pass through the specific tower
-            x = self.spikeNets[g](
-                x, mask=folded_mask, training=training
-            )  # Output shape: (Batch*MaxSpks, nFeatures)
+            folded_mask = (
+                tf.reshape(group_mask, [-1]) if group_mask is not None else None
+            )
+            x = self.spikeNets[g](x, mask=folded_mask, training=training)
+            x = x + self.amp_projs[g](log_amp)  # Add log amplitude projection
+
+            if hasattr(self, "vq_layers") and len(self.vq_layers) > 0:
+                # 1. Lock to unit sphere to prevent initialization scale-collapse
+                x = self.pre_vq_bn[g](x, mask=folded_mask, training=training)
+                x = self.unit_norm(x)
+                # 2. Quantize using this specific tetrode's private dictionary
+                x = self.vq_layers[g](x, mask=folded_mask, training=training)
+                valid_1d = tf.reshape(
+                    is_valid_spike, [-1, 1]
+                )  # shape (Batch*MaxSpks,1)
+                # 3. Ensure output remains on unit sphere for the transformer
+                x = tf.where(valid_1d, x, tf.zeros_like(x))  # Zero out invalid spikes
 
             # Reshape back to (Batch, MaxSpks, Features)
             x = tf.reshape(x, [-1, max_spikes, self.params.nFeatures])
@@ -1193,9 +1341,17 @@ class SpikeEncoder(tf.keras.layers.Layer):
         ]
 
     def build(self, input_shape):
-        # No trainable weights in this layer, but we need to call build on sub-layers
+        if self.built:
+            return
+
         for g in range(len(input_shape)):
-            self.spikeNets[g].build((None, self.params.nChannelsPerGroup[g], 32))
+            n_ch = self.params.nChannelsPerGroup[g]
+            self.spikeNets[g].build((None, n_ch, 32))
+            self.amp_projs[g].build((None, n_ch))
+            self.pre_vq_bn[g].build((None, self.params.nFeatures))
+            if len(self.vq_layers) > g:
+                self.vq_layers[g].build((None, self.params.nFeatures))
+
         super().build(input_shape)
 
     def get_config(self):
@@ -1205,6 +1361,8 @@ class SpikeEncoder(tf.keras.layers.Layer):
             "nGroups": self.params.nGroups,
             "nChannelsPerGroup": self.params.nChannelsPerGroup,
             "nFeatures": self.params.nFeatures,
+            "use_vq_bottleneck": getattr(self.params, "use_vq_bottleneck", False),
+            "deviceName": self.deviceName,
         }
         # turns spikeNets into a list of their configs (assuming they are serializable)
         serialized_nets = [tf.keras.layers.serialize(net) for net in self.spikeNets]
@@ -1215,6 +1373,7 @@ class SpikeEncoder(tf.keras.layers.Layer):
                 "conv_dim": self.conv_dim,
                 "max_nb_spikes": self.max_nb_spikes,
                 "max_spikes_per_group": self.max_spikes_per_group,
+                "name": self.name,
             }
         )
         return config
@@ -1425,10 +1584,27 @@ class SpikeSequenceProcessor(tf.keras.layers.Layer):
                 raw_spikes = inputs_to_spike_nets[
                     g
                 ]  # Shape: (Batch, MaxSpikes, Channels, 32)
+
+                # Normalize raw spikes to have unit RMS per spike (across channels and time) - better for waveform decoder
+                x_f32 = tf.cast(raw_spikes, tf.float32)
+                rms = tf.sqrt(
+                    tf.reduce_mean(tf.square(x_f32), axis=[-2, -1], keepdims=True)
+                    + 1e-8
+                )
+                norm_spikes = tf.math.divide_no_nan(x_f32, rms)
+
+                # Ensure padded/empty spikes stay exactly 0.0
+                is_valid = tf.reduce_any(
+                    tf.not_equal(x_f32, 0), axis=[-2, -1], keepdims=True
+                )
+                norm_spikes = tf.where(
+                    is_valid, norm_spikes, tf.zeros_like(norm_spikes)
+                )
+
                 # Flatten the Channels and Time dimensions
                 current_raw_dim = self.n_channels_per_group[g] * 32
-                flat_raw = tf.reshape(
-                    raw_spikes,
+                flat_norm = tf.reshape(
+                    norm_spikes,
                     [
                         -1,
                         self.max_spikes_per_group,
@@ -1437,19 +1613,19 @@ class SpikeSequenceProcessor(tf.keras.layers.Layer):
                 )
                 pad_size = max_raw_dim - current_raw_dim
                 if pad_size > 0:
-                    flat_raw = tf.pad(
-                        flat_raw,
+                    flat_norm = tf.pad(
+                        flat_norm,
                         paddings=[[0, 0], [0, 0], [0, pad_size]],
                         mode="CONSTANT",
                         constant_values=0,
                     )
                 # Pad with a zero "null spike" to match the latent gather logic
                 null_raw = tf.zeros(
-                    [tf.shape(flat_raw)[0], 1, tf.shape(flat_raw)[-1]],
-                    dtype=flat_raw.dtype,
+                    [tf.shape(flat_norm)[0], 1, tf.shape(flat_norm)[-1]],
+                    dtype=flat_norm.dtype,
                 )
-                padded_raw = tf.concat([flat_raw, null_raw], axis=1)
-                all_raw_groups.append(padded_raw)
+                padded_norm = tf.concat([flat_norm, null_raw], axis=1)
+                all_raw_groups.append(padded_norm)
 
             pool_raw = kops.concatenate(all_raw_groups, axis=1)
             # -------------------------------------------------------------
@@ -1538,7 +1714,26 @@ class SpikeSequenceProcessor(tf.keras.layers.Layer):
     def from_config(cls, config):
         spike_encoder_config = config.pop("spike_encoder")
         spike_encoder = tf.keras.utils.deserialize_keras_object(spike_encoder_config)
-        params = AttrDict(config.pop("params"))
+        try:
+            params = config.pop("params", spike_encoder.params)
+            if isinstance(params, dict):
+                # Convert dict to AttrDict for consistency
+                params = AttrDict(params)
+        except Exception:
+            print(
+                "Warning: 'params' not found in config. Falling back to spike_encoder.params."
+            )
+            params = AttrDict(
+                {
+                    "nGroups": config.get("n_groups"),
+                    "nFeatures": config.get("n_features"),
+                    "nChannelsPerGroup": config.get("n_channels_per_group", []),
+                    "use_diversity_loss": config.get("use_diversity_loss", True),
+                    "diversity_temperature": config.get("diversity_temperature", 0.1),
+                    "diversity_alpha": config.get("diversity_alpha", 1.0),
+                    "diversity_weight": config.get("diversity_weight", 0.1),
+                }
+            )
         return cls(spike_encoder=spike_encoder, params=params, **config)
 
 
@@ -2029,8 +2224,118 @@ class PositionalEncoding(tf.keras.layers.Layer):
             shape=(),
             initializer="ones",
             trainable=True,
+            dtype="float32",
         )
         super().build(input_shape)
+
+
+@keras.saving.register_keras_serializable(package="neuroencoders")
+class OrdinalPositionalEncoding(tf.keras.layers.Layer):
+    """
+    Time-scale & spike-count invariant positional encoding.
+    Maps valid spikes [0 .. N_valid-1] onto normalized ordinal rank rho in [0.0, 1.0].
+    """
+
+    def __init__(self, max_len=512, d_model=128, max_freq=32.0, **kwargs):
+        self.device = kwargs.pop("device", "/cpu:0")
+        super().__init__(**kwargs)
+        self.d_model = d_model
+        self.max_len = max_len
+        self.max_freq = float(max_freq)
+        self.supports_masking = True
+
+    def build(self, input_shape):
+        # Log-spaced frequencies covering [1, max_freq] cycles across the normalized [0, 1] sequence
+        half_dim = self.d_model // 2
+        freqs = (
+            np.exp(
+                np.arange(0, half_dim, dtype=np.float32)
+                * (np.log(self.max_freq) / max(half_dim - 1, 1))
+            )
+            * np.pi
+        )
+        self.freqs = self.add_weight(
+            name="ordinal_freqs",
+            shape=(1, 1, half_dim),
+            initializer=tf.keras.initializers.Constant(freqs[None, None, :]),
+            trainable=False,
+        )
+        self.pe_weight = self.add_weight(
+            name="pe_weight",
+            shape=(),
+            initializer="ones",
+            trainable=True,
+            dtype="float32",
+        )
+        super().build(input_shape)
+
+    def call(self, x, mask=None):
+        with get_device_context(self.device):
+            input_dtype = kops.dtype(x)
+            target_dtype = (
+                tf.float32 if input_dtype in (tf.float16, tf.bfloat16) else input_dtype
+            )
+            sqrt_d_model = kops.cast(np.sqrt(self.d_model), target_dtype)
+            x_scaled = kops.multiply(kops.cast(x, target_dtype), sqrt_d_model)
+
+            # Derive valid mask if not explicitly passed
+            if mask is not None:
+                valid_mask = kops.cast(mask, tf.bool)
+            else:
+                valid_mask = tf.reduce_any(tf.not_equal(x, 0.0), axis=-1)  # (B, S)
+
+            valid_float = tf.cast(valid_mask, tf.float32)
+            # Ordinal index 0, 1, ..., N_valid - 1 per sample
+            seq_idx = tf.cumsum(valid_float, axis=1) - 1.0
+            seq_len = tf.reduce_sum(valid_float, axis=1, keepdims=True)
+
+            # Normalized ordinal rank rho in [0.0, 1.0] (0.5 if only 1 spike)
+            rho = tf.where(
+                seq_len > 1.0,
+                seq_idx / tf.maximum(seq_len - 1.0, 1.0),
+                0.5,
+            )
+            rho = tf.where(valid_mask, rho, 0.0)[..., tf.newaxis]  # (B, S, 1)
+
+            angles = rho * tf.cast(self.freqs, tf.float32)  # (B, S, D//2)
+            pe = tf.concat([tf.sin(angles), tf.cos(angles)], axis=-1)
+            # Pad 1 channel if d_model is odd
+            if self.d_model % 2 == 1:
+                pe = tf.pad(pe, [[0, 0], [0, 0], [0, 1]])
+
+            pe_scaled = kops.multiply(
+                pe, kops.cast(np.sqrt(self.d_model), target_dtype)
+            )
+            weight = kops.cast(self.pe_weight, target_dtype)
+            embedded_x = kops.add(x_scaled, kops.multiply(pe_scaled, weight))
+
+            # padded pos should have no effect on the embedding; zero out padded positions
+            embedded_x = tf.where(
+                valid_mask[..., tf.newaxis], embedded_x, tf.zeros_like(embedded_x)
+            )
+            embedded_x = kops.cast(
+                embedded_x, input_dtype
+            )  # Cast back to original dtype
+
+            if mask is not None:
+                embedded_x._keras_mask = mask
+            return embedded_x
+
+    def compute_output_shape(self, input_shape):
+        return input_shape
+
+    def compute_mask(self, inputs, mask=None):
+        return mask
+
+    def get_config(self):
+        base_config = super().get_config()
+        return {
+            **base_config,
+            "max_len": self.max_len,
+            "d_model": self.d_model,
+            "max_freq": self.max_freq,
+            "device": self.device,
+        }
 
 
 @keras.saving.register_keras_serializable(package="neuroencoders")
@@ -2114,7 +2419,8 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
         d_model=64,
         num_heads=8,
         ff_dim1=256,
-        dropout_rate=0.15,
+        dropout_rate=0.30,
+        weight_decay=0.0,
         device="/cpu:0",
         **kwargs,
     ):
@@ -2127,8 +2433,16 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
             self.d_model
         )  # Output dimension matches input for residual connection
         self.dropout_rate = dropout_rate
+        self.weight_decay = weight_decay
+
         self.device = device
         self.supports_masking = True  # To indicate that this layer supports masking
+
+        reg = (
+            tf.keras.regularizers.l2(self.weight_decay)
+            if self.weight_decay > 0
+            else None
+        )
 
         with get_device_context(self.device):
             # Layer normalization at the beginning
@@ -2138,6 +2452,8 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
             self.mha = tf.keras.layers.MultiHeadAttention(
                 num_heads=num_heads,
                 key_dim=d_model // num_heads,
+                dropout=dropout_rate,
+                kernel_regularizer=reg,
                 name="mha",
             )
 
@@ -2145,13 +2461,15 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
             self.dropout1 = tf.keras.layers.Dropout(dropout_rate)
 
             # Feedforward network
-            self.ff_layer1 = tf.keras.layers.Dense(self.ff_dim1, activation="gelu")
-            self.ff_layer2 = tf.keras.layers.Dense(self.ff_dim2)
+            self.ff_layer1 = tf.keras.layers.Dense(
+                self.ff_dim1, activation="gelu", kernel_regularizer=reg
+            )
+            self.dropout_ff1 = tf.keras.layers.Dropout(dropout_rate)
+            self.ff_layer2 = tf.keras.layers.Dense(self.ff_dim2, kernel_regularizer=reg)
+            self.dropout_ff2 = tf.keras.layers.Dropout(dropout_rate)
 
             # Final layer normalization
             self.norm2 = tf.keras.layers.LayerNormalization(epsilon=1e-6)
-
-        self.supports_masking = True  # To indicate that this layer supports masking
 
     def compute_output_shape(self, input_shape):
         """
@@ -2188,7 +2506,9 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
             # Feedforward network
             x_norm2 = self.norm2(x)
             ff_output = self.ff_layer1(x_norm2)
+            ff_output = self.dropout_ff1(ff_output, training=training)
             ff_output = self.ff_layer2(ff_output)
+            ff_output = self.dropout_ff2(ff_output, training=training)
 
             # Final layer norm and residual connection
             x = kops.add(x, ff_output)  # Residual connection
@@ -2215,6 +2535,7 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
                 "num_heads": self.num_heads,
                 "ff_dim1": self.ff_dim1,
                 "dropout_rate": self.dropout_rate,
+                "weight_decay": self.weight_decay,
                 "device": self.device,
             }
         )
@@ -2232,9 +2553,11 @@ class TransformerEncoderBlock(tf.keras.layers.Layer):
             "num_heads": config.get("num_heads", 8),
             "ff_dim1": config.get("ff_dim1", 256),
             "dropout_rate": config.get("dropout_rate", 0.5),
+            "weight_decay": config.get("weight_decay", 0.0),
             "device": config.get("device", "/cpu:0"),
         }
-        return cls(**layer_config)
+        config.update(layer_config)
+        return cls(**config)
 
     def build(self, input_shape):
         """
@@ -2607,17 +2930,17 @@ class NeuralDataAugmentation:
     """Highly optimized, fully vectorized Neural data augmentation pipeline."""
 
     def __init__(self, **kwargs):
-        self.keep_original = kwargs.get("keep_original", True)
+        self.keep_original = kwargs.get("keep_original", False)
         self.num_augmentations = kwargs.get("num_augmentations", 11)
-        self.white_noise_std = kwargs.get("white_noise_std", 0.05)
-        self.offset_noise_std = kwargs.get("offset_noise_std", 0.05)
-        self.cumulative_noise_std = kwargs.get("cumulative_noise_std", 0.02)
+        self.white_noise_std = kwargs.get("white_noise_std", 0.08)
+        self.offset_noise_std = kwargs.get("offset_noise_std", 0.06)
+        self.cumulative_noise_std = kwargs.get("cumulative_noise_std", 0.03)
         self.time_shift_max = int(kwargs.get("time_shift_max", 2))
-        self.channel_dropout_rate = float(kwargs.get("channel_dropout_rate", 0.02))
-        self.spike_dropout_rate = float(kwargs.get("spike_dropout_rate", 0.03))
+        self.channel_dropout_rate = float(kwargs.get("channel_dropout_rate", 0.10))
+        self.spike_dropout_rate = float(kwargs.get("spike_dropout_rate", 0.00))
         self.span_mask_prob = float(kwargs.get("span_mask_prob", 0.15))
         self.span_mask_max_width = int(kwargs.get("span_mask_max_width", 4))
-        self.amplitude_jitter_std = float(kwargs.get("amplitude_jitter_std", 0.02))
+        self.amplitude_jitter_std = float(kwargs.get("amplitude_jitter_std", 0.08))
         self.normalize = kwargs.get("normalize", False)
         self.normalization_stats = kwargs.get("normalization_stats", None)
 
@@ -3832,6 +4155,11 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
                 dtype=tf.int32,
             )
 
+            coords_np = np.stack(
+                [self.Xc_tf.numpy().flatten(), self.Yc_tf.numpy().flatten()], axis=-1
+            ).astype(np.float32)  # [H*W, 2]
+            self.grid_coords_tf = tf.constant(coords_np, dtype=tf.float32)
+
             self.N_valid = kops.shape(mask_indices)[0]
             if self.loss_type == "wasserstein":
                 self._precompute_cost_matrix()
@@ -3907,9 +4235,93 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
             if is_multistep:
                 # loss_val is currently shape (Batch * K,). Reshape to (Batch, K) and mean over K.
                 loss_val = kops.reshape(loss_val, (batch_size, k_steps))
-                loss_val = kops.mean(loss_val, axis=-1)
+                # Triangular weights peaking at K // 2 (t=0) and decaying to 0.3 at the outer edges
+                idx = kops.arange(k_steps, dtype=loss_val.dtype)
+                center = kops.cast(k_steps // 2, loss_val.dtype)
+                denom = kops.maximum(center, kops.cast(1.0, loss_val.dtype))
+                token_weights = 1.0 - 0.7 * (kops.abs(idx - center) / denom)
+                token_weights = token_weights / kops.mean(
+                    token_weights
+                )  # Preserve overall loss scale
 
+                loss_val = kops.mean(
+                    loss_val * kops.expand_dims(token_weights, axis=0), axis=-1
+                )
+
+                if is_multistep and true_shape[-1] == 2 and k_steps > 1:
+                    pred_xy = kops.reshape(
+                        self._expected_xy_from_logits(y_pred_flat),
+                        (batch_size, k_steps, 2),
+                    )
+                    # Compute target expectation on the SAME masked grid as pred_xy
+                    # so heatmap KL/Wasserstein and trajectory loss share the exact same optimum!
+                    P_target = tf.cast(y_true_heatmaps, tf.float32) * tf.cast(
+                        self.allowed_mask_tf, tf.float32
+                    )
+                    P_target = P_target / (
+                        tf.reduce_sum(P_target, axis=[1, 2], keepdims=True) + 1e-7
+                    )
+                    P_flat_t = tf.reshape(P_target, (-1, self.GRID_H * self.GRID_W))
+
+                    coords = tf.stack(
+                        [
+                            tf.reshape(tf.cast(self.Xc_tf, tf.float32), [-1]),
+                            tf.reshape(tf.cast(self.Yc_tf, tf.float32), [-1]),
+                        ],
+                        axis=-1,
+                    )
+
+                    gt_xy_masked = tf.reshape(
+                        tf.matmul(P_flat_t, coords), (batch_size, k_steps, 2)
+                    )
+
+                    valid_pts = tf.reduce_all(
+                        tf.math.is_finite(tf.cast(y_true, tf.float32)), axis=-1
+                    )
+                    valid_steps = valid_pts[:, 1:] & valid_pts[:, :-1]
+
+                    pred_deltas = pred_xy[:, 1:, :] - pred_xy[:, :-1, :]
+                    gt_deltas = gt_xy_masked[:, 1:, :] - gt_xy_masked[:, :-1, :]
+
+                    sq_err = tf.reduce_sum(tf.square(pred_deltas - gt_deltas), axis=-1)
+                    mse_seq = tf.reduce_sum(
+                        tf.where(valid_steps, sq_err, 0.0), axis=-1
+                    ) / tf.maximum(
+                        tf.reduce_sum(tf.cast(valid_steps, tf.float32), axis=-1), 1.0
+                    )
+
+                    pred_span = pred_xy[:, -1, :] - pred_xy[:, 0, :]
+                    gt_span = gt_xy_masked[:, -1, :] - gt_xy_masked[:, 0, :]
+                    valid_span = valid_pts[:, -1] & valid_pts[:, 0]
+
+                    gt_norm = tf.sqrt(tf.reduce_sum(tf.square(gt_span), axis=-1) + 1e-8)
+                    pred_norm = tf.sqrt(
+                        tf.reduce_sum(tf.square(pred_span), axis=-1) + 1e-8
+                    )
+                    moving_mask = valid_span & (gt_norm > 0.02)
+
+                    cos_sim = tf.reduce_sum(pred_span * gt_span, axis=-1) / (
+                        pred_norm * gt_norm
+                    )
+                    dir_loss = tf.where(moving_mask, 1.0 - cos_sim, 0.0)
+
+                    # Scaled so safe_kl leads spatial localization while seq_loss preserves ordering
+                    loss_val = loss_val + kops.cast(
+                        10.0 * mse_seq + 0.5 * dir_loss, loss_val.dtype
+                    )
             return loss_val
+
+    def _expected_xy_from_logits(self, logits_hw):
+        """Differentiable soft-argmax over allowed maze bins -> (Batch*K, 2)."""
+
+        logits_f32 = tf.cast(logits_hw, tf.float32)
+        forbid_mask = tf.cast(self.forbid_mask_tf, tf.float32)
+        masked_logits = tf.where(tf.expand_dims(forbid_mask, 0) > 0.5, -1e9, logits_f32)
+        probs = tf.nn.softmax(
+            tf.reshape(masked_logits, (-1, self.GRID_H * self.GRID_W)), axis=-1
+        )
+
+        return tf.matmul(probs, self.grid_coords_tf)  # (B*K, 2)
 
     def get_config(self):
         """Return the config dict for serialization"""
@@ -3943,7 +4355,11 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
                 "sinkhorn_eps": self.sinkhorn_eps,
                 "loss_type": self.loss_type,
                 "scale": self.scale,
-                "WMAP": self.WMAP,
+                "WMAP": self.WMAP.numpy().tolist()
+                if hasattr(self, "WMAP") and hasattr(self.WMAP, "numpy")
+                else None,
+                "device": self.deviceName,
+                "return_batch": self.return_batch,
             }
         )
         return config
@@ -3951,15 +4367,33 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
     @classmethod
     def from_config(cls, config):
         """Create layer from config dict"""
+        wmap = config.pop("WMAP", None)
         layer_config = {
             "training_positions": config.get("training_positions"),
             "grid_size": config.get("grid_size", DEFAULT_GRIDSIZE),
-            "sigma": config.get("sigma", 0.03),
+            "sigma": config.get("sigma", 0.05),
+            "sinkhorn_eps": config.get("sinkhorn_eps", 0.4),
             "l_function_layer_params": config.get("l_function_layer_params", None),
             "maze_params": config.get("maze_params", None),
             "name": config.get("name", "gaussian_heatmap_losses"),
+            "loss_type": config.get("loss_type", "safe_kl"),
+            "scale": config.get("scale", False),
+            "device": config.get("device", None),
+            "return_batch": config.get("return_batch", False),
         }
-        return cls(**layer_config)
+        obj = cls(**layer_config)
+
+        if wmap is not None:
+            if isinstance(wmap, list):
+                obj.WMAP = tf.constant(wmap, dtype=tf.float32)
+            elif isinstance(wmap, dict) and wmap.get("class_name") == "__tensor__":
+                wmap = wmap["config"]["value"]
+            else:
+                wmap = tf.keras.saving.deserialize_keras_object(wmap)
+
+            obj.WMAP = tf.constant(wmap, dtype=tf.float32)
+
+        return obj
 
     def build(self, input_shape):
         """Build the layer"""
@@ -3992,7 +4426,7 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
             kops.sum(weights) + self.EPS
         )
 
-        return kops.mean(loss_per_sample)
+        return kops.cast(kops.reshape(loss_per_sample, (-1, 1)), logits_hw.dtype)
 
     @tf.function
     def _kl_heatmap_loss(self, logits_hw, target_hw, wmap=None, scale=False):
@@ -4054,17 +4488,12 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
             loss_per_sample = kops.sum(kl, axis=[1, 2]) / (
                 kops.sum(weights * valid_mask) + safe_eps
             )
-            final_loss = kops.mean(loss_per_sample)
-
         else:
-            # Compute final loss with scaling to prevent gradient explosion
-            final_loss = kops.mean(kops.mean(kl, axis=[1, 2]))
+            loss_per_sample = kops.mean(kl, axis=[1, 2])
 
         if scale:
-            # Scale down the loss to prevent gradient explosion (divide by 100)
-            return final_loss / 100.0
-
-        return final_loss
+            loss_per_sample = loss_per_sample / 100.0
+        return kops.cast(kops.reshape(loss_per_sample, (-1, 1)), logits_hw.dtype)
 
     @tf.function
     def _safe_kl_heatmap_loss(
@@ -4075,65 +4504,59 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         scale=False,
     ):
         """
-        Numerically stable KL divergence loss between target heatmap (P) and predicted (Q).
-        Equivalent to KL(P||Q), but implemented using TensorFlow cross-entropy ops.
+        Numerically stable KL(P || Q) computed strictly in float32 via log_softmax.
         """
-        batch_size = tf.shape(logits_hw)[0]
-        allowed_mask = self.allowed_mask_tf
+        logits_f32 = tf.cast(logits_hw, tf.float32)
+        target_f32 = tf.cast(target_hw, tf.float32)
+        batch_size = tf.shape(logits_f32)[0]
+        allowed_mask = tf.cast(self.allowed_mask_tf, tf.float32)
+        forbid_mask = tf.cast(self.forbid_mask_tf, tf.float32)
 
-        # Accept both flattened [B, H*W] and image-shaped [B, H, W] targets.
-        if len(target_hw.shape) == 2:
-            target_hw = kops.reshape(target_hw, (batch_size, self.GRID_H, self.GRID_W))
+        if len(target_f32.shape) == 2:
+            target_f32 = tf.reshape(target_f32, (batch_size, self.GRID_H, self.GRID_W))
 
-        # Clip logits for stability and apply forbid mask
-        masked_logits = kops.where(
-            kops.expand_dims(self.forbid_mask_tf, 0) > 0,
-            self.NEG,
-            logits_hw,
+        # Mask forbidden maze cells with -1e9 in float32 before log_softmax
+        masked_logits = tf.where(
+            tf.expand_dims(forbid_mask, 0) > 0.5,
+            -1e9,
+            logits_f32,
         )
-        logits_flat = kops.reshape(
-            masked_logits, (batch_size, self.GRID_H * self.GRID_W)
+        logits_flat = tf.reshape(masked_logits, (batch_size, self.GRID_H * self.GRID_W))
+
+        # Normalize target distribution P over allowed bins
+        P = target_f32 * allowed_mask
+        P_sum = tf.reduce_sum(P, axis=[1, 2], keepdims=True)
+        P = tf.where(
+            P_sum > 1e-7,
+            P / (P_sum + 1e-7),
+            allowed_mask / tf.reduce_sum(allowed_mask),
         )
+        P = P / (tf.reduce_sum(P, axis=[1, 2], keepdims=True) + 1e-7)
+        P_flat = tf.reshape(P, (batch_size, self.GRID_H * self.GRID_W))
 
-        # Normalize target distribution P
-        P = target_hw * allowed_mask
-        P_sum = kops.sum(P, axis=[1, 2], keepdims=True)
-        P = kops.where(
-            P_sum > self.EPS,
-            P / (P_sum + self.EPS),
-            allowed_mask / kops.sum(allowed_mask),
-        )
-        P = P / (kops.sum(P, axis=[1, 2], keepdims=True) + self.EPS)
-        P_flat = kops.reshape(P, (batch_size, self.GRID_H * self.GRID_W))
+        # Exact float32 log_softmax avoids bfloat16 underflow and gradient saturation
+        log_q = tf.nn.log_softmax(logits_flat, axis=-1)
+        ce = -tf.reduce_sum(P_flat * log_q, axis=-1)
+        entropy = -tf.reduce_sum(P_flat * tf.math.log(P_flat + 1e-7), axis=-1)
+        kl = tf.maximum(ce - entropy, 0.0)
 
-        # --- KL(P||Q) = cross_entropy(P,Q) - entropy(P) ---
-        q_probs = kops.softmax(logits_flat, axis=-1)  # Convert logits to probabilities
-        ce = -kops.sum(P_flat * kops.log(q_probs + self.EPS), axis=-1)  # [B]
-        entropy = -kops.sum(P_flat * tf.math.log(P_flat + self.EPS), axis=-1)  # [B]
-        kl = ce - entropy
-
-        # Apply weighting map if provided
         if wmap is not None:
-            weights = kops.cast(wmap[None], "float32")
-            valid_mask = kops.cast(weights > 0, "float32")
-            wsum = kops.sum(weights * valid_mask) + self.EPS
-            kl = kl * (kops.sum(weights) / wsum)
+            weights = tf.cast(wmap[None], tf.float32)
+            valid_mask = tf.cast(weights > 0, tf.float32)
+            wsum = tf.reduce_sum(weights * valid_mask) + 1e-7
+            kl = kl * (tf.reduce_sum(weights) / wsum)
 
-        loss = kops.mean(kl)
-        if scale:
-            loss /= 100.0
-        return loss
+        loss = kl / 100.0 if scale else kl
+        return tf.cast(tf.reshape(loss, (-1, 1)), logits_hw.dtype)
 
     def _precompute_cost_matrix(self):
         """
         Calculate the cost matrix using NumPy/Eager mode BEFORE the graph builds.
         """
-        # 1. Use pure NumPy for the grid if possible, or force Eager execution
-        # If self.GRID_W and self.GRID_H are integers, this is easy:
-        xs = np.linspace(0.0, 1.0, self.GRID_W)
-        ys = np.linspace(0.0, 1.0, self.GRID_H)
-        x_grid, y_grid = np.meshgrid(xs, ys)
-        coords = np.stack([x_grid, y_grid], axis=-1).reshape(-1, 2)  # [H*W, 2]
+        # 1. Use the exact same (Xc_tf, Yc_tf) bin-center grid as SpatialConstraintsMixin
+        coords = np.stack(
+            [self.Xc_tf.numpy().flatten(), self.Yc_tf.numpy().flatten()], axis=-1
+        ).astype(np.float32)  # [H*W, 2]
 
         # 2. Get allowed indices as a concrete NumPy array
         mask_np = self.get_allowed_mask(use_tensorflow=False).flatten()
@@ -4151,7 +4574,12 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         lj = lin_coords_np[:, None]  # [N_valid, 1]
         C_raw = np.abs(li - lj)
 
+        # add euclidean distance too
+        diff_2d = coords_allowed[:, None, :] - coords_allowed[None, :, :]
+        C_eucl = np.sqrt(np.sum(np.square(diff_2d), axis=-1) + 1e-12)
+
         # 5. Rescale and Store as Tensors
+        C_raw = 0.6 * C_raw + 0.4 * C_eucl
         C_rescaled, info = rescale_cost_matrix(C_raw)
 
         # These are now truly constants that Keras can bake into the graph
@@ -4179,19 +4607,12 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         Refactored: Instead of a matrix, we precompute a sorted indexing map
         to allow O(N) Wasserstein via 1D CDF.
         """
-        # 1. Build coordinate grid [H*W, 2]
-        xs = np.linspace(0.0, 1.0, self.GRID_W)
-        ys = np.linspace(0.0, 1.0, self.GRID_H)
-        x_grid, y_grid = np.meshgrid(xs, ys)
-        self.all_grid_coords = np.stack([x_grid, y_grid], axis=-1).reshape(
-            -1, 2
-        )  # [H*W, 2]
-
-        # 2. Get allowed indices as a concrete NumPy array
         mask_np = self.get_allowed_mask(use_tensorflow=False).flatten()
         allowed_idx_np = np.where(mask_np > 0)[0].astype(np.int32)
 
-        coords_allowed = self.all_grid_coords[allowed_idx_np]  # [N_allowed, 2]
+        coords_allowed = tf.gather(
+            self.grid_coords_tf, allowed_idx_np
+        )  # [N_allowed, 2]
 
         # 3. Get 1D Maze Positions (linearized) if possible
         if self.l_function_layer is not None:
@@ -4223,36 +4644,35 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         KL divergence + optional Wasserstein distance (Sinkhorn)
         using precomputed linearized maze cost matrix.
         """
-        dtype = logits_hw.dtype
         if alpha is None:
             alpha = 3  # default weight for Wasserstein penalty
 
-        batch_size = kops.shape(logits_hw)[0]
-        allowed_mask = kops.cast(self.allowed_mask_tf, dtype)
-        kops.cast(self.forbid_mask_tf, dtype)
-        cost_matrix = kops.cast(self.cost_matrix, dtype)
-        target_hw = kops.cast(target_hw, dtype)
-        kops.cast(self.NEG, dtype)
-        EPS = kops.cast(self.EPS, dtype)
+        logits_f32 = tf.cast(logits_hw, tf.float32)
+        target_f32 = tf.cast(target_hw, tf.float32)
+        allowed_mask = tf.cast(self.allowed_mask_tf, tf.float32)
+        forbid_mask = tf.cast(self.forbid_mask_tf, tf.float32)
+        cost_matrix = tf.cast(self.cost_matrix, tf.float32)
+        eps = 1e-7
+
+        batch_size = kops.shape(logits_f32)[0]
 
         # # Mask + logits flatten
-        # masked_logits = kops.where(
-        #     kops.expand_dims(forbid_mask, 0) > 0,
-        #     NEG,
-        #     logits_hw,
-        # )
+        masked_logits = kops.where(
+            kops.expand_dims(forbid_mask, 0) > 0.5, self.NEG, logits_f32
+        )
 
-        logits_flat = kops.reshape(logits_hw, (batch_size, self.GRID_H * self.GRID_W))
+        logits_flat = kops.reshape(
+            masked_logits, (batch_size, self.GRID_H * self.GRID_W)
+        )
 
-        # Normalize target P
-        P = target_hw * allowed_mask
+        # Normalize target P across allowed bins
+        P = target_f32 * allowed_mask
         P_sum = kops.sum(P, axis=[1, 2], keepdims=True)
         P = kops.where(
-            P_sum > EPS,
-            P / (P_sum + EPS),
+            P_sum > eps,
+            P / (P_sum + eps),
             allowed_mask / kops.sum(allowed_mask),
         )
-        P = P / (kops.sum(P, axis=[1, 2], keepdims=True) + EPS)
         P_flat = kops.reshape(P, (batch_size, self.GRID_H * self.GRID_W))
 
         # --- KL(P||Q) ---
@@ -4261,22 +4681,26 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         P_allowed = tf.gather(P_flat, self.allowed_indices, axis=1)  # [B, N_valid]
         q_allowed = tf.gather(q_probs, self.allowed_indices, axis=1)  # [B, N_valid]
 
-        ce = -kops.sum(P_allowed * kops.log(q_allowed + EPS), axis=-1)
-        entropy = -kops.sum(P_allowed * tf.math.log(P_allowed + EPS), axis=-1)
+        P_allowed = P_allowed / (kops.sum(P_allowed, axis=1, keepdims=True) + eps)
+        q_allowed = q_allowed / (kops.sum(q_allowed, axis=1, keepdims=True) + eps)
+
+        ce = -kops.sum(P_allowed * kops.log(q_allowed + eps), axis=-1)
+        entropy = -kops.sum(P_allowed * tf.math.log(P_allowed + eps), axis=-1)
         kl = ce - entropy  # [B]
 
         # --- Wasserstein penalty ---
         if alpha > 0.0:
-            # use precomputed CPU-side constants (self.kernel, self.cost_matrix)
-            P_allowed = P_allowed / (kops.sum(P_allowed, axis=1, keepdims=True) + 1e-9)
-            q_allowed = q_allowed / (kops.sum(q_allowed, axis=1, keepdims=True) + 1e-9)
-            temp = kops.matmul(P_allowed, cost_matrix)  # [batch, N]
-            W = kops.sum(temp * q_allowed, axis=1)  # [batch]
-            loss = kl + alpha * kops.log(W + kops.expand_dims(EPS, 0))
+            p_cost = kops.matmul(P_allowed, cost_matrix)  # [batch, N_valid]
+            w_pq = kops.sum(p_cost * q_allowed, axis=1)  # E_{P,Q}[C]
+            w_pp = kops.sum(
+                p_cost * P_allowed, axis=1
+            )  # E_{P,P}[C] (target spread baseline)
+            w_excess = tf.nn.relu(w_pq - w_pp)  # [batch, batch]
+            loss = kl + float(alpha) * w_excess
         else:
             loss = kl
 
-        return kops.reshape(loss, (-1, 1))
+        return kops.cast(kops.reshape(loss, (-1, 1)), logits_hw.dtype)
 
     def _safe_linear_kl_wasserstein_heatmap_loss(
         self,
@@ -5149,6 +5573,8 @@ class WandBErrorMapCallback(tf.keras.callbacks.Callback):
     def __init__(self, save_dir: str = "wandb_images", **kwargs):
         super().__init__()
         self.save_dir = save_dir
+        if self.save_dir is None or self.save_dir.strip() == "":
+            self.save_dir = "wandb_images"
 
         if not os.path.exists(self.save_dir):
             os.makedirs(self.save_dir)
@@ -5405,6 +5831,11 @@ class LearnableTemperature(tf.keras.layers.Layer):
         )
         return config
 
+    @classmethod
+    def from_config(cls, config):
+        config.pop("kl_weight", None)  # Remove if present for backward compatibility
+        return cls(**config)
+
 
 @tf.keras.utils.register_keras_serializable(package="neuroencoders")
 def scaled_sigmoid(x, high=2 * np.pi):
@@ -5488,6 +5919,7 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
 
         # 7. Cross entropy with soft targets
         loss_per_anchor = -tf.reduce_sum(w_norm * log_prob, axis=1)
+        loss_per_anchor = kops.cast(loss_per_anchor, self.storage_dtype)
 
         return kops.reshape(loss_per_anchor, (-1, 1))
 
@@ -5507,10 +5939,12 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
         """
         # y_true: (batch, 2+) coords, y_pred: (batch, D) latent
         # Ensure float32 for numerical stability (mixed precision)
-        dtype = y_pred.dtype
+        dtype = tf.float32
+        y_pred = kops.cast(y_pred, dtype)
         y_true = kops.cast(y_true, dtype)
         sigma = kops.cast(self.sigma, dtype)
         eps = kops.cast(self.eps, dtype)
+
         if self.learnable_temperature:
             if y_pred.shape.rank is not None and y_pred.shape[-1] is not None:
                 if y_pred.shape[-1] < 2:
@@ -5519,9 +5953,11 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
                     )
             temperature_raw = y_pred[:, -1:]
             z = y_pred[:, :-1]
-            temperature = tf.nn.softplus(temperature_raw) + self.temperature_floor
+            # Offset by -2.2 so softplus(0 - 2.2) ≈ 0.105 (matching fixed T=0.1),
+            # and cap at 0.35 so T cannot escape to 1.0 and flatten softmax.
+            temperature = tf.nn.softplus(temperature_raw - 2.2) + self.temperature_floor
             temperature = tf.clip_by_value(
-                temperature, self.temperature_floor, self.temperature_max
+                temperature, self.temperature_floor, min(self.temperature_max, 0.35)
             )
         else:
             z = y_pred
@@ -5589,7 +6025,8 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
                     d2 = r - 2 * tf.matmul(pos, pos, transpose_b=True) + tf.transpose(r)
                     d2 = tf.maximum(d2, eps)
                 else:
-                    d2 = tf.abs(pos - tf.transpose(pos))
+                    # square linear distance
+                    d2 = tf.square(pos - tf.transpose(pos))
 
                 # 5. Distance weighting (soft positives)
                 kernel = tf.exp(-0.5 * d2 / (sigma**2))
@@ -5879,10 +6316,12 @@ class ContrastiveWeightsMonitor(tf.keras.metrics.Metric):
 
 @tf.keras.utils.register_keras_serializable(package="neuroencoders")
 class PlotContrastiveWeightsCallback(tf.keras.callbacks.Callback):
-    def __init__(self, save_dir="log_weights_monitor", **kwargs):
+    def __init__(self, save_dir=None, **kwargs):
         super().__init__()
         self.save_dir = save_dir
-        os.makedirs(save_dir, exist_ok=True)
+        if self.save_dir is None or not isinstance(self.save_dir, str):
+            self.save_dir = "log_weights_monitor"
+        os.makedirs(self.save_dir, exist_ok=True)
 
     def on_epoch_end(self, epoch, logs=None):
         if epoch != 1:
@@ -5980,7 +6419,9 @@ class TransformerIdentityAuditCallback(tf.keras.callbacks.Callback):
     def __init__(self, val_dataset, save_dir="transformer_audit_results", **kwargs):
         super().__init__()
         self.val_dataset = val_dataset
-        self.save_dir = save_dir
+        self.save_dir = (
+            save_dir if save_dir is not None else "transformer_audit_results"
+        )
         self.epoch_outputs = {}
         self.original_calls = {}
 
@@ -6240,10 +6681,13 @@ class MultiTokenSpatialDensityHead(tf.keras.layers.Layer):
         grid_size=(35, 35),
         num_heads=4,
         sigma=0.05,
+        max_freq=32.0,
+        positional_encoding_type: str = "sinusoidal",
         **kwargs,
     ):
         self.GRID_H, self.GRID_W = grid_size
         self.n_bins = kwargs.pop("n_bins", self.GRID_H * self.GRID_W)
+        use_bias = kwargs.pop("use_bias", False)
 
         assert self.n_bins == self.GRID_H * self.GRID_W, (
             f"n_bins ({self.n_bins}) must equal GRID_H * GRID_W ({self.GRID_H * self.GRID_W})"
@@ -6257,46 +6701,163 @@ class MultiTokenSpatialDensityHead(tf.keras.layers.Layer):
         self.d_model = d_model
         self.num_heads = num_heads
         self.sigma = sigma
+        self.max_freq = float(max_freq)
+        self.positional_encoding_type = positional_encoding_type
 
-        self.cross_attention = keras.layers.MultiHeadAttention(
-            num_heads=self.num_heads,
-            key_dim=self.d_model // self.num_heads,
-            name="density_cross_mha",
-        )
-        self.norm = keras.layers.LayerNormalization(
-            epsilon=1e-6, name="layer_normalization_23"
-        )
+        if self.positional_encoding_type == "ordinal":
+            self.norm_1 = keras.layers.LayerNormalization(
+                epsilon=1e-6, name="layer_normalization_1"
+            )
+            self.self_attention = keras.layers.MultiHeadAttention(
+                num_heads=self.num_heads,
+                key_dim=self.d_model // self.num_heads,
+                name="trajectory_self_mha",
+            )
+            self.norm_2 = keras.layers.LayerNormalization(
+                epsilon=1e-6, name="layer_normalization_2"
+            )
+            self.ord_pe_proj = keras.layers.Dense(
+                self.d_model, use_bias=False, name="ordinal_basis_proj"
+            )
+        elif self.positional_encoding_type == "sinusoidal":
+            self.norm = keras.layers.LayerNormalization(
+                epsilon=1e-6, name="layer_normalization"
+            )
+            self.cross_attention = keras.layers.MultiHeadAttention(
+                num_heads=self.num_heads,
+                key_dim=self.d_model // self.num_heads,
+                name="density_cross_mha",
+            )
 
         # 1. Add expansion capacity to mimick transformer decoder behavior
         self.expansion_dense_1 = keras.layers.Dense(
             self.dense_1,
             activation="silu",
             name="decoder_1",
-            kernel_regularizer="l2",
+            kernel_regularizer=None,
         )
         self.expansion_dense_2 = keras.layers.Dense(
             self.dense_2,
             activation="silu",
             name="decoder_2",
-            kernel_regularizer="l2",
+            kernel_regularizer=None,
         )
         self.heatmap_dense = keras.layers.Dense(
-            self.n_bins, activation=None, name="spatial_logits"
+            self.n_bins, activation=None, use_bias=use_bias, name="spatial_logits"
         )
+        self.token_norm = keras.layers.LayerNormalization(
+            epsilon=1e-6, name="density_token_norm"
+        )
+
+    def _encode_ordinal_rho(self, rho):
+        """
+        Maps normalized rank rho [0, 1] to sinusoidal positional encoding for ordinal queries.
+        """
+
+        angles = tf.cast(rho, tf.float32)[..., None] * tf.cast(
+            self.ordinal_freqs, tf.float32
+        )
+        pe = tf.concat([tf.sin(angles), tf.cos(angles)], axis=-1)
+        if self.d_model % 2 == 1:
+            pe = tf.pad(pe, [[0, 0]] * (len(pe.shape) - 1) + [[0, 1]])
+        return pe
 
     def build(self, input_shape):
-        self.temporal_queries = self.add_weight(
-            name="temporal_queries",
-            shape=(1, self.k_steps, self.d_model),
-            initializer="glorot_uniform",
-            trainable=True,
-        )
 
         query_shape = (None, self.k_steps, self.d_model)
-        self.cross_attention.build(
-            query_shape=query_shape, value_shape=input_shape, key_shape=input_shape
-        )
-        self.norm.build(query_shape)
+
+        if self.positional_encoding_type == "ordinal":
+            half_dim = self.d_model // 2
+            freqs = (
+                np.exp(
+                    np.arange(0, half_dim, dtype=np.float32)
+                    * (np.log(self.max_freq) / max(half_dim - 1, 1))
+                )
+                * np.pi
+            )
+            self.ordinal_freqs = self.add_weight(
+                name="ordinal_freqs",
+                shape=(half_dim,),
+                initializer=tf.keras.initializers.Constant(freqs),
+                trainable=False,
+            )
+            # 1. Fixed ordinal anchor q_k = k / (K - 1) in [0, 1] matching OrdinalPositionalEncoding
+            if self.k_steps > 1:
+                q_frac = np.linspace(0.0, 1.0, self.k_steps, dtype=np.float32)[
+                    :, None
+                ]  # (K, 1)
+            else:
+                q_frac = np.array([[0.5]], dtype=np.float32)
+
+            angles = q_frac * freqs[None, :]  # (K, D//2)
+            anchor_pe = np.concatenate([np.sin(angles), np.cos(angles)], axis=-1)
+            if self.d_model % 2 == 1:
+                anchor_pe = np.pad(anchor_pe, [[0, 0], [0, 1]])
+
+            self.ordinal_query_anchors = self.add_weight(
+                name="ordinal_query_anchors",
+                shape=(1, self.k_steps, self.d_model),
+                initializer=tf.keras.initializers.Constant(anchor_pe[None, :, :]),
+                trainable=False,
+            )
+
+            # Small learned residual per query step
+            self.query_offsets = self.add_weight(
+                name="temporal_queries",
+                shape=(1, self.k_steps, self.d_model),
+                initializer=tf.keras.initializers.RandomNormal(stddev=0.02),
+                trainable=True,
+            )
+            self.ord_pe_proj.build((None, None, self.d_model))
+            self.norm_1.build(query_shape)
+            self.self_attention.build(
+                query_shape=query_shape, value_shape=query_shape, key_shape=query_shape
+            )
+            self.norm_2.build(query_shape)
+
+            # replacing cross_attention and forcing paying attention to position encoding
+            # Multi-scale temporal sharpness across heads (broad context -> sharp local trajectory)
+            init_sharpness = np.linspace(1.5, 20.0, self.num_heads, dtype=np.float32)
+            # Inverse softplus so softplus(raw_gamma) == init_sharpness at step 0
+            inv_sp = np.log(np.expm1(init_sharpness))
+            self.temporal_sharpness_raw = self.add_weight(
+                name="temporal_sharpness_raw",
+                shape=(1, self.num_heads, 1, 1),
+                initializer=tf.keras.initializers.Constant(inv_sp[None, :, None, None]),
+                trainable=True,
+            )
+            self.q_proj = keras.layers.Dense(
+                self.d_model, use_bias=False, name="cross_q_proj"
+            )
+            self.k_proj = keras.layers.Dense(
+                self.d_model, use_bias=False, name="cross_k_proj"
+            )
+            self.v_proj = keras.layers.Dense(
+                self.d_model, use_bias=False, name="cross_v_proj"
+            )
+            self.out_proj = keras.layers.Dense(
+                self.d_model, use_bias=True, name="cross_out_proj"
+            )
+            self.q_proj.build(query_shape)
+            self.k_proj.build(input_shape)
+            self.v_proj.build(input_shape)
+            self.out_proj.build(query_shape)
+
+        elif self.positional_encoding_type == "sinusoidal":
+            self.temporal_queries = self.add_weight(
+                name="temporal_queries",
+                shape=(1, self.k_steps, self.d_model),
+                initializer="glorot_uniform",
+                trainable=True,
+            )
+            self.norm.build(query_shape)
+            self.cross_attention.build(
+                query_shape=query_shape, value_shape=input_shape, key_shape=input_shape
+            )
+        else:
+            raise ValueError(
+                f"positional_encoding_type must be 'ordinal' or 'sinusoidal', got {self.positional_encoding_type}"
+            )
 
         self.expansion_dense_1.build(query_shape)
         query_shape_1 = query_shape[:-1] + (self.dense_1,)
@@ -6316,6 +6877,8 @@ class MultiTokenSpatialDensityHead(tf.keras.layers.Layer):
         kernel = kernel / np.sum(kernel)
         self.gaussian_kernel = tf.constant(kernel, dtype=tf.float32)
 
+        self.token_norm.build(input_shape)
+
         super().build(input_shape)
 
     def compute_mask(self, inputs, mask=None):
@@ -6324,58 +6887,167 @@ class MultiTokenSpatialDensityHead(tf.keras.layers.Layer):
 
     def call(self, spike_tokens, mask=None, training=False):
         batch_size = kops.shape(spike_tokens)[0]
-        queries = kops.repeat(self.temporal_queries, batch_size, axis=0)
+        seq_len = kops.shape(spike_tokens)[1]
+        target_dtype = spike_tokens.dtype
+
+        spike_tokens = self.token_norm(spike_tokens)
+        if mask is not None:
+            spike_tokens = tf.where(
+                tf.expand_dims(kops.cast(mask, "bool"), -1),
+                spike_tokens,
+                tf.cast(0.0, spike_tokens.dtype),
+            )
+
+        if mask is None:
+            # Fallback if upstream UnMaskingLayer stripped _keras_mask
+            mask = tf.reduce_any(tf.not_equal(spike_tokens, 0.0), axis=-1)
+
+        if self.positional_encoding_type == "ordinal":
+            # 1. Valid spike ordinal ranks rho in [0, 1]: shape (B, S)
+            if mask is not None:
+                bool_mask_1d = kops.cast(mask, "bool")
+                valid_f = tf.cast(bool_mask_1d, tf.float32)
+                cum_idx = tf.cumsum(valid_f, axis=1) - 1.0
+                n_valid = tf.reduce_sum(valid_f, axis=1, keepdims=True)
+                spike_rho = tf.where(
+                    n_valid > 1.0,
+                    cum_idx / tf.maximum(n_valid - 1.0, 1.0),
+                    0.5,
+                )
+                spike_rho = tf.where(bool_mask_1d, spike_rho, 0.0)
+            else:
+                spike_rho = tf.broadcast_to(
+                    tf.linspace(0.0, 1.0, seq_len)[None, :], (batch_size, seq_len)
+                )
+
+            # Query ordinal anchors q_k = k / (K - 1): shape (1, K)
+            if self.k_steps > 1:
+                query_rho = tf.linspace(0.0, 1.0, self.k_steps)[None, :]
+            else:
+                query_rho = tf.constant([[0.5]], dtype=tf.float32)
+
+            # 2. Multi-head Q, K, V projections
+            head_dim = self.d_model // self.num_heads
+            base_queries = kops.cast(
+                self.ordinal_query_anchors, target_dtype
+            ) + kops.cast(self.query_offsets, target_dtype)
+            queries = kops.repeat(base_queries, batch_size, axis=0)
+
+            Q = tf.reshape(
+                self.q_proj(queries),
+                (batch_size, self.k_steps, self.num_heads, head_dim),
+            )
+            K = tf.reshape(
+                self.k_proj(spike_tokens),
+                (batch_size, seq_len, self.num_heads, head_dim),
+            )
+            V = tf.reshape(
+                self.v_proj(spike_tokens),
+                (batch_size, seq_len, self.num_heads, head_dim),
+            )
+
+            Q = tf.transpose(Q, [0, 2, 1, 3])  # (B, H, K, d_h)
+            K = tf.transpose(K, [0, 2, 1, 3])  # (B, H, S, d_h)
+            V = tf.transpose(V, [0, 2, 1, 3])  # (B, H, S, d_h)
+
+            # Content attention logits in float32
+            scale = tf.math.rsqrt(tf.cast(head_dim, tf.float32))
+            scores = (
+                tf.matmul(
+                    tf.cast(Q, tf.float32), tf.cast(K, tf.float32), transpose_b=True
+                )
+                * scale
+            )
+
+            # 3. Direct multi-scale ordinal temporal bias: -gamma_h * (rho_i - q_k)^2
+            diff_sq = tf.square(
+                query_rho[:, None, :, None] - spike_rho[:, None, None, :]
+            )
+            gamma = tf.nn.softplus(
+                tf.cast(self.temporal_sharpness_raw, tf.float32)
+            )  # (1, H, 1, 1)
+            scores = scores - gamma * diff_sq
+
+            # Apply padding mask
+            if mask is not None:
+                bool_mask = kops.cast(mask, "bool")
+                has_any = tf.reduce_any(bool_mask, axis=1, keepdims=True)
+                safe_mask = tf.where(
+                    has_any, bool_mask, tf.ones_like(bool_mask)
+                )  # (B, S)
+                scores = tf.where(safe_mask[:, None, None, :], scores, -1e9)
+
+            attn_weights = tf.nn.softmax(scores, axis=-1)  # (B, H, K, S)
+            attended_heads = tf.matmul(
+                attn_weights, tf.cast(V, tf.float32)
+            )  # (B, H, K, d_h)
+            attended_concat = tf.reshape(
+                tf.transpose(attended_heads, [0, 2, 1, 3]),
+                (batch_size, self.k_steps, self.d_model),
+            )
+            attended = self.out_proj(kops.cast(attended_concat, target_dtype))
+
+            x = self.norm_1(attended)
+            traj_refined = self.self_attention(
+                query=x, value=x, key=x, attention_mask=None, training=training
+            )
+            x = self.norm_2(x + traj_refined)
+
+        elif self.positional_encoding_type == "sinusoidal":
+            queries = kops.repeat(self.temporal_queries, batch_size, axis=0)
+            attn_mask = None
+            if mask is not None:
+                bool_mask = kops.cast(mask, "bool")
+                has_any = tf.reduce_any(bool_mask, axis=1, keepdims=True)
+                safe_mask = tf.where(has_any, bool_mask, tf.ones_like(bool_mask))
+                attn_mask = kops.expand_dims(safe_mask, axis=1)
+                attn_mask = kops.broadcast_to(
+                    attn_mask, (batch_size, self.k_steps, seq_len)
+                )
+
+            attended = self.cross_attention(
+                query=queries,
+                value=spike_tokens,
+                key=spike_tokens,
+                attention_mask=attn_mask,
+                training=training,
+            )
+            x = self.norm(queries + attended)
+        else:
+            raise ValueError(
+                f"positional_encoding_type must be 'ordinal' or 'sinusoidal', got {self.positional_encoding_type}"
+            )
 
         attn_mask = None
         if mask is not None:
             bool_mask = kops.cast(mask, "bool")
-            attn_mask = kops.expand_dims(bool_mask, axis=1)
+            has_any = tf.reduce_any(bool_mask, axis=1, keepdims=True)
+            safe_mask = tf.where(has_any, bool_mask, tf.ones_like(bool_mask))
+            attn_mask = kops.expand_dims(safe_mask, axis=1)
             attn_mask = kops.broadcast_to(
-                attn_mask, (batch_size, self.k_steps, kops.shape(spike_tokens)[1])
+                attn_mask, (batch_size, self.k_steps, seq_len)
             )
 
-        attended = self.cross_attention(
-            query=queries,
-            value=spike_tokens,
-            key=spike_tokens,
-            attention_mask=attn_mask,
-            training=training,
-        )
-        x = self.norm(queries + attended)
-
-        # Expand dimensionality, similar to GaussianHeatmap
         x = self.expansion_dense_1(x)
         x = self.expansion_dense_2(x)
-        logits = self.heatmap_dense(x)  # Shape: (Batch, K, n_bins)
+        logits = self.heatmap_dense(x)
 
-        # TEST: skip the convolution to avoid border effects in the inner maze
-
-        # logits_4d = kops.reshape(
-        #     logits, (batch_size * self.k_steps, self.GRID_H, self.GRID_W, 1)
-        # )
-        #
-        # pad = int(self.pad_size)
-        # logits_padded = tf.pad(
-        #     logits_4d,
-        #     paddings=[[0, 0], [pad, pad], [pad, pad], [0, 0]],
-        #     mode="SYMMETRIC",
-        # )
-        #
-        # kernel_tf = kops.cast(self.gaussian_kernel[:, :, None, None], logits_4d.dtype)
-        #
-        # logits_smoothed = tf.nn.conv2d(
-        #     logits_padded,
-        #     kernel_tf,
-        #     strides=[1, 1, 1, 1],
-        #     padding="VALID",
-        # )  # already shape (Batch*K, GRID_H, GRID_W, 1)
-        #
-        # final_logits = kops.reshape(
-        #     logits_smoothed[:, :, :, 0], (batch_size, self.k_steps, self.n_bins)
-        # )
-        # return final_logits
-
-        return logits  # Shape: (Batch, K, n_bins)
+        logits_4d = kops.reshape(
+            logits, (batch_size * self.k_steps, self.GRID_H, self.GRID_W, 1)
+        )
+        pad = int(self.pad_size)
+        logits_padded = tf.pad(
+            logits_4d,
+            paddings=[[0, 0], [pad, pad], [pad, pad], [0, 0]],
+            mode="SYMMETRIC",
+        )
+        kernel_tf = kops.cast(self.gaussian_kernel[:, :, None, None], logits_4d.dtype)
+        logits_smoothed = tf.nn.conv2d(
+            logits_padded, kernel_tf, strides=[1, 1, 1, 1], padding="VALID"
+        )
+        return kops.reshape(
+            logits_smoothed[:, :, :, 0], (batch_size, self.k_steps, self.n_bins)
+        )
 
     def compute_output_shape(self, input_shape):
         return (input_shape[0], self.k_steps, self.n_bins)
@@ -6391,16 +7063,25 @@ class MultiTokenSpatialDensityHead(tf.keras.layers.Layer):
                 "grid_size": (self.GRID_H, self.GRID_W),
                 "num_heads": self.num_heads,
                 "sigma": self.sigma,
+                "max_freq": self.max_freq,
+                "positional_encoding_type": self.positional_encoding_type,
+                "use_bias": self.heatmap_dense.use_bias,
             }
         )
         return config
 
     @classmethod
     def from_config(cls, config):
+        config.update(
+            {
+                "use_bias": config.get("use_bias", True),
+            }
+        )
         return cls(**config)
 
 
-class VectorQuantizer(tf.keras.layers.Layer):
+@keras.saving.register_keras_serializable(package="neuroencoders")
+class OldVectorQuantizer(tf.keras.layers.Layer):
     def __init__(
         self,
         num_embeddings,
@@ -6424,28 +7105,46 @@ class VectorQuantizer(tf.keras.layers.Layer):
         self.decay = decay
         self.epsilon = epsilon
         self.variational = variational
-        if self.variational:
-            self.kl_weight = tf.Variable(
-                0.0, trainable=False, dtype=tf.float32, name="vq_kl_weight"
-            )
+        self.vq_number = 0  # Counter for VQ forward passes
+        # check if object name has a number suffix, if so, extract it and set vq_number accordingly
+        match = re.search(r"vq_.*(\d+)$", self.name)
+        if match:
+            self.vq_number = int(match.group(1))
 
         self.supports_masking = True
 
-        self.vq_metric = tf.keras.metrics.Mean(name="vq_loss")
-        self.kl_metric = tf.keras.metrics.Mean(name="kl_vq_loss")
-        self.vq_perplexity_metric = tf.keras.metrics.Mean(name="vq_perplexity")
+        self.vq_metric = tf.keras.metrics.Mean(name=f"vq_loss_{self.vq_number}")
+        self.kl_metric = tf.keras.metrics.Mean(name=f"kl_vq_loss_{self.vq_number}")
+        self.vq_perplexity_metric = tf.keras.metrics.Mean(
+            name=f"vq_perplexity_{self.vq_number}"
+        )
+        self.pct_active_metric = tf.keras.metrics.Mean(
+            name=f"vq_pct_active_{self.vq_number}"
+        )
 
     def build(self, input_shape):
+        if self.built:
+            return
+
         if self.variational:
+            self.kl_weight = tf.Variable(
+                0.0,
+                trainable=False,
+                dtype=tf.float32,
+                name=f"vq_kl_weight_{self.vq_number}",
+            )
             self.mu_proj = tf.keras.layers.Dense(
                 self.embedding_dim, name="vq_mu_proj", use_bias=True
             )
+            self.mu_proj.build(input_shape)
             self.logvar_proj = tf.keras.layers.Dense(
                 self.embedding_dim,
                 name="vq_logvar_proj",
                 use_bias=True,
                 bias_initializer=tf.keras.initializers.Constant(-5.0),
             )  # we want small initial variance to encourage exploration
+            self.logvar_proj.build(input_shape)
+
         # 1. The main codebook (No longer trainable via gradients!)
         self.embeddings = self.add_weight(
             shape=(self.embedding_dim, self.num_embeddings),
@@ -6476,12 +7175,14 @@ class VectorQuantizer(tf.keras.layers.Layer):
             trainable=False,
             dtype=tf.float32,
         )
+        super().build(input_shape)
 
     def compute_output_shape(self, input_shape):
         return input_shape
 
     def call(self, inputs, mask=None, training=None):
         compute_dtype = inputs.dtype
+        pct_active = 100.0  # Default to 100% if no mask is provided
 
         # =====================================================================
         # 1. VARIATIONAL SAMPLING (Reparameterization Trick)
@@ -6605,16 +7306,33 @@ class VectorQuantizer(tf.keras.layers.Layer):
             q_latent_loss = tf.reduce_sum(
                 (quantized_fp32 - tf.stop_gradient(inputs_fp32)) ** 2 * mask_expanded
             ) / (tf.reduce_sum(mask_float) * self.embedding_dim + 1e-8)
+            pct_active = (
+                tf.reduce_sum(mask_float) / tf.cast(tf.size(mask_float), tf.float32)
+            ) * 100.0
         else:
             q_latent_loss = tf.reduce_mean(
                 (quantized_fp32 - tf.stop_gradient(inputs_fp32)) ** 2
             )
 
+        self.pct_active_metric.update_state(pct_active)
+
         total_commitment_loss = self.commitment_cost * q_latent_loss
         self.add_loss(total_commitment_loss)
         self.vq_metric.update_state(total_commitment_loss)
 
-        avg_probs = tf.reduce_mean(encodings, axis=0)
+        encodings_perplex = tf.cast(encodings, tf.float32)
+        if mask is not None:
+            flat_mask_f32 = tf.cast(tf.reshape(mask, [-1]), tf.float32)
+            valid_count = tf.maximum(tf.reduce_sum(flat_mask_f32), 1.0)
+            avg_probs = (
+                tf.reduce_sum(
+                    encodings_perplex * tf.expand_dims(flat_mask_f32, -1), axis=0
+                )
+                / valid_count
+            )
+        else:
+            avg_probs = tf.reduce_mean(encodings_perplex, axis=0)
+
         perplexity = tf.exp(-tf.reduce_sum(avg_probs * tf.math.log(avg_probs + 1e-10)))
         self.vq_perplexity_metric.update_state(perplexity)
 
@@ -6691,36 +7409,315 @@ class VectorQuantizer(tf.keras.layers.Layer):
 
     @classmethod
     def from_config(cls, config):
+        config.pop("kl_weight", None)  # Remove deprecated key if present
         return cls(**config)
 
     @property
     def metrics(self):
         return (
-            [self.vq_metric, self.kl_metric, self.vq_perplexity_metric]
+            [
+                self.vq_metric,
+                self.kl_metric,
+                self.vq_perplexity_metric,
+                self.pct_active_metric,
+            ]
             if self.variational
-            else [self.vq_metric, self.vq_perplexity_metric]
+            else [self.vq_metric, self.vq_perplexity_metric, self.pct_active_metric]
         )
 
 
+@keras.saving.register_keras_serializable(package="neuroencoders")
+class VectorQuantizer(tf.keras.layers.Layer):
+    """
+    Spherical EMA Vector Quantizer with XLA-safe dead-code revival.
+    Preserves natural firing-rate imbalance (no uniform-usage penalty) while
+    preventing codebook shrinkage via unit-sphere projection after every EMA step.
+    """
+
+    def __init__(
+        self,
+        num_embeddings: int = 32,
+        embedding_dim: int = 32,
+        commitment_cost: float = 0.10,
+        decay: float = 0.99,
+        variational: bool = False,
+        **kwargs,
+    ):
+        self.deviceName = kwargs.pop("device", None)
+        super().__init__(**kwargs)
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.commitment_cost = float(commitment_cost)
+        self.decay = float(decay)
+        self.variational = bool(variational)
+        self.supports_masking = True
+
+        self.vq_number = 0  # Counter for VQ forward passes
+        # check if object name has a number suffix, if so, extract it and set vq_number accordingly
+        match = re.search(r"vq_.*(\d+)$", self.name)
+        if match:
+            self.vq_number = int(match.group(1))
+
+        self.vq_metric = tf.keras.metrics.Mean(name=f"vq_loss_{self.vq_number}")
+        self.kl_metric = tf.keras.metrics.Mean(name=f"kl_vq_loss_{self.vq_number}")
+        self.vq_perplexity_metric = tf.keras.metrics.Mean(
+            name=f"vq_perplexity_{self.vq_number}"
+        )
+        self.pct_active_metric = tf.keras.metrics.Mean(
+            name=f"vq_pct_active_{self.vq_number}"
+        )
+        self.n_active_metric = tf.keras.metrics.Mean(
+            name=f"vq_n_active_{self.vq_number}"
+        )
+        self.batch_cluster_size_metric = tf.keras.metrics.Mean(
+            name=f"vq_batch_cluster_size_{self.vq_number}"
+        )
+
+    def build(self, input_shape):
+        if self.built:
+            return
+        init_vecs = np.random.randn(self.num_embeddings, self.embedding_dim).astype(
+            np.float32
+        )
+        init_vecs /= np.linalg.norm(init_vecs, axis=-1, keepdims=True) + 1e-8
+
+        self.embeddings = self.add_weight(
+            name="embeddings",
+            shape=(self.num_embeddings, self.embedding_dim),
+            initializer=tf.keras.initializers.Constant(init_vecs),
+            trainable=False,
+            dtype=tf.float32,
+        )
+        self.ema_cluster_size = self.add_weight(
+            name="ema_cluster_size",
+            shape=(self.num_embeddings,),
+            initializer=tf.keras.initializers.Ones(),
+            trainable=False,
+            dtype=tf.float32,
+        )
+        self.ema_w = self.add_weight(
+            name="ema_w",
+            shape=(self.num_embeddings, self.embedding_dim),
+            initializer=tf.keras.initializers.Constant(init_vecs.copy()),
+            trainable=False,
+            dtype=tf.float32,
+        )
+        super().build(input_shape)
+
+    def call(self, inputs, mask=None, training=None):
+        orig_dtype = inputs.dtype
+        z_f32 = tf.cast(inputs, tf.float32)
+        z_e = tf.math.l2_normalize(z_f32, axis=-1)
+
+        if mask is not None:
+            valid = tf.cast(tf.reshape(mask, [-1]), tf.float32)
+            pct_active = (
+                tf.reduce_sum(valid) / tf.cast(tf.size(valid), tf.float32)
+            ) * 100.0
+        else:
+            valid = tf.cast(
+                tf.reduce_any(tf.not_equal(z_f32, 0.0), axis=-1), tf.float32
+            )
+            pct_active = 100.0
+
+        self.pct_active_metric.update_state(pct_active)
+
+        valid_sum = tf.maximum(tf.reduce_sum(valid), 1.0)
+
+        # Explicitly cast weights to float32 so Keras 3 mixed-precision auto-casting doesn't downcast to bfloat16
+        e_norm = tf.math.l2_normalize(tf.cast(self.embeddings, tf.float32), axis=-1)
+        similarity = tf.matmul(z_e, e_norm, transpose_b=True)
+        encoding_indices = tf.argmax(similarity, axis=-1)
+        encodings = tf.one_hot(encoding_indices, self.num_embeddings, dtype=tf.float32)
+        encodings = encodings * tf.expand_dims(valid, -1)
+        batch_cluster_size = tf.reduce_sum(encodings, axis=0)
+
+        if training:
+            decay = tf.cast(self.decay, tf.float32)
+            ema_cluster_size_f32 = tf.cast(self.ema_cluster_size, tf.float32)
+            ema_w_f32 = tf.cast(self.ema_w, tf.float32)
+
+            batch_dw = tf.matmul(encodings, z_e, transpose_a=True)
+
+            new_cluster_size = (
+                decay * ema_cluster_size_f32 + (1.0 - decay) * batch_cluster_size
+            )
+            new_ema_w = decay * ema_w_f32 + (1.0 - decay) * batch_dw
+            new_embeddings = tf.math.l2_normalize(new_ema_w, axis=-1)
+
+            # XLA-safe dead-code revival in float32
+            _, valid_order = tf.nn.top_k(valid, k=tf.shape(z_e)[0])
+            n_valid_int = tf.maximum(tf.cast(valid_sum, tf.int32), 1)
+            sample_idx = tf.gather(
+                valid_order,
+                tf.math.floormod(tf.range(self.num_embeddings), n_valid_int),
+            )
+            reseed_vecs = tf.math.l2_normalize(
+                tf.gather(z_e, sample_idx)
+                + tf.random.normal(
+                    (self.num_embeddings, self.embedding_dim),
+                    stddev=0.02,
+                    dtype=tf.float32,
+                ),
+                axis=-1,
+            )
+
+            is_dead = tf.expand_dims(new_cluster_size < 0.25, -1)
+            new_embeddings = tf.where(is_dead, reseed_vecs, new_embeddings)
+            new_cluster_size = tf.where(
+                new_cluster_size < 0.25,
+                tf.ones_like(new_cluster_size, dtype=tf.float32),
+                new_cluster_size,
+            )
+            new_ema_w = new_embeddings * tf.expand_dims(new_cluster_size, -1)
+
+            self.ema_cluster_size.assign(new_cluster_size)
+            self.ema_w.assign(new_ema_w)
+            self.embeddings.assign(new_embeddings)
+            e_norm = new_embeddings
+
+        z_q = tf.matmul(encodings, e_norm)
+        z_q_st = z_e + tf.stop_gradient(z_q - z_e)
+
+        commit_loss = (
+            tf.reduce_sum(
+                tf.reduce_mean(tf.square(z_e - tf.stop_gradient(z_q)), axis=-1) * valid
+            )
+            / valid_sum
+        )
+        self.add_loss(tf.cast(self.commitment_cost, tf.float32) * commit_loss)
+        self.vq_metric.update_state(
+            tf.cast(self.commitment_cost, tf.float32) * commit_loss
+        )
+
+        probs = tf.reduce_sum(encodings, axis=0) / valid_sum
+        entropy = -tf.reduce_sum(probs * tf.math.log(probs + 1e-10))
+        perplexity = tf.exp(entropy)
+        self.vq_perplexity_metric.update_state(perplexity)
+        n_active = tf.reduce_sum(tf.cast(probs > 0.01, tf.float32))
+        self.n_active_metric.update_state(n_active)
+        self.batch_cluster_size_metric.update_state(batch_cluster_size)
+
+        z_q_st = tf.where(
+            tf.expand_dims(valid > 0.5, -1), z_q_st, tf.zeros_like(z_q_st)
+        )
+        return tf.cast(z_q_st, orig_dtype)
+
+    def get_config(self):
+        config = super().get_config()
+        config.update(
+            {
+                "num_embeddings": self.num_embeddings,
+                "embedding_dim": self.embedding_dim,
+                "commitment_cost": self.commitment_cost,
+                "decay": self.decay,
+                "variational": self.variational,
+            }
+        )
+        return config
+
+    @property
+    def metrics(self):
+        return [
+            self.vq_metric,
+            self.vq_perplexity_metric,
+            self.pct_active_metric,
+            self.n_active_metric,
+            self.batch_cluster_size_metric,
+        ]
+
+
+def _tf_median_1d(x_1d):
+    """Exact median of a 1D float32 tensor using pure TensorFlow ops."""
+    n = tf.size(x_1d)
+    sorted_x = tf.sort(x_1d)
+    mid = n // 2
+    # Odd n -> sorted_x[mid]; even n -> average of sorted_x[mid - 1] and sorted_x[mid]
+    return tf.cond(
+        tf.equal(n % 2, 1),
+        lambda: sorted_x[mid],
+        lambda: 0.5 * (sorted_x[mid - 1] + sorted_x[mid]),
+    )
+
+
 class UnsupervisedReconstructionLoss(tf.keras.layers.Layer):
-    def __init__(self, loss_weight=0.5, name="spike_recon_loss", **kwargs):
+    def __init__(
+        self,
+        loss_weight=0.5,
+        mad_multiplier=1.4826,
+        min_delta=1e-3,
+        max_delta=None,
+        name="spike_recon_loss",
+        **kwargs,
+    ):
         super().__init__(name=name, **kwargs)
         self.loss_weight = loss_weight
-        self.reconstruction_metric = tf.keras.metrics.Mean(name="spike_recon_mse")
+        self.mad_multiplier = mad_multiplier
+        self.min_delta = min_delta
+        self.max_delta = max_delta
+        self.reconstruction_metric = tf.keras.metrics.Mean(name="spike_recon_loss")
+        self.delta_metric = tf.keras.metrics.Mean(name="spike_huber_delta")
+
+    def _compute_mad_delta(self, residuals, mask_weight):
+        # Broadcast mask to match the full residuals tensor shape
+        active_bool = tf.broadcast_to(
+            tf.greater(tf.cast(mask_weight, tf.float32), 0.0),
+            tf.shape(residuals),
+        )
+        flat_res = tf.reshape(residuals, [-1])
+        flat_mask = tf.reshape(active_bool, [-1])
+        masked_res = tf.boolean_mask(flat_res, flat_mask)
+
+        def _fallback():
+            return tf.constant(self.min_delta, dtype=tf.float32)
+
+        def _estimate():
+            med = _tf_median_1d(masked_res)
+            abs_dev = tf.abs(masked_res - med)
+            mad = _tf_median_1d(abs_dev)
+            delta = tf.cast(self.mad_multiplier, tf.float32) * mad
+            delta = tf.maximum(delta, tf.constant(self.min_delta, dtype=tf.float32))
+            if self.max_delta is not None:
+                delta = tf.minimum(delta, tf.constant(self.max_delta, dtype=tf.float32))
+            return delta
+
+        raw_delta = tf.cond(tf.greater(tf.size(masked_res), 0), _estimate, _fallback)
+        return tf.stop_gradient(raw_delta)
 
     def call(self, inputs):
         reconstructed, target, mask = inputs
-        # Cast mask for stable float32 math
+        recon_f32 = tf.cast(reconstructed, tf.float32)
+        target_f32 = tf.cast(target, tf.float32)
         mask_f32 = tf.cast(mask, tf.float32)
-        mask_expanded = tf.expand_dims(mask_f32, -1)
 
-        # Calculate Masked MSE
-        mse_loss = tf.reduce_sum(
-            tf.cast(tf.square(reconstructed - target), tf.float32) * mask_expanded
-        ) / (tf.reduce_sum(mask_f32) * tf.cast(tf.shape(target)[-1], tf.float32) + 1e-8)
+        # Broadcast mask to match target if target has a trailing feature dimension
+        if target_f32.shape.rank == mask_f32.shape.rank + 1:
+            mask_weight = tf.expand_dims(mask_f32, -1)
+            denom = (
+                tf.reduce_sum(mask_f32) * tf.cast(tf.shape(target_f32)[-1], tf.float32)
+                + 1e-8
+            )
+        else:
+            mask_weight = mask_f32
+            denom = tf.reduce_sum(mask_f32) + 1e-8
 
-        self.add_loss(self.loss_weight * mse_loss)
-        self.reconstruction_metric.update_state(self.loss_weight * mse_loss)
+        residuals = target_f32 - recon_f32
+        delta = self._compute_mad_delta(residuals, mask_weight)
+
+        # Piecewise Huber loss with adaptive delta
+        abs_e = tf.abs(residuals)
+        huber_elem = tf.where(
+            tf.less_equal(abs_e, delta),
+            0.5 * tf.square(abs_e),
+            delta * (abs_e - 0.5 * delta),
+        )
+
+        masked_loss = tf.reduce_sum(huber_elem * mask_weight) / denom
+        weighted_loss = self.loss_weight * masked_loss
+
+        self.add_loss(weighted_loss)
+        self.reconstruction_metric.update_state(weighted_loss)
+        self.delta_metric.update_state(delta)
 
         return reconstructed
 
@@ -6732,7 +7729,14 @@ class UnsupervisedReconstructionLoss(tf.keras.layers.Layer):
 
     def get_config(self):
         config = super().get_config()
-        config.update({"loss_weight": self.loss_weight})
+        config.update(
+            {
+                "loss_weight": self.loss_weight,
+                "mad_multiplier": self.mad_multiplier,
+                "min_delta": self.min_delta,
+                "max_delta": self.max_delta,
+            }
+        )
         return config
 
     @classmethod
@@ -6741,22 +7745,27 @@ class UnsupervisedReconstructionLoss(tf.keras.layers.Layer):
 
     @property
     def metrics(self):
-        return [self.reconstruction_metric]
+        return [self.reconstruction_metric, self.delta_metric]
 
 
 class VQVisualizerCallback(tf.keras.callbacks.Callback):
-    def __init__(self, log_dir):
+    def __init__(self, log_dir, layer=None):
         super().__init__()
         # Create a dedicated TensorBoard writer for the images
+        if log_dir is None:
+            log_dir = os.path.join("logs", "vq_visuals")
         self.file_writer = tf.summary.create_file_writer(log_dir + "/vq_visuals")
         self.log_dir = log_dir
+        if layer is not None:
+            self.vq_layer = layer
+        else:
+            self.vq_layer = self.model.get_layer("vq_bottleneck")
 
     def on_epoch_end(self, epoch, logs=None):
         try:
             # 1. Extract the EMA Codebook Weights
-            vq_layer = self.model.get_layer("vq_bottleneck")
             codebook = (
-                vq_layer.embeddings.numpy()
+                self.vq_layer.embeddings.numpy()
             )  # Shape: (embedding_dim, num_embeddings)
             codebook = codebook.T  # Transpose to (num_embeddings, embedding_dim)
 
@@ -6825,22 +7834,346 @@ class VQVisualizerCallback(tf.keras.callbacks.Callback):
 
 
 class KLAnnealingCallback(tf.keras.callbacks.Callback):
-    def __init__(self, target_weight=0.0001, warmup_epochs=10):
+    def __init__(self, target_weight=0.0001, warmup_epochs=10, layer=None):
         super().__init__()
         self.target_weight = target_weight
         self.warmup_epochs = warmup_epochs
+        if layer is not None:
+            self.vq_layer = layer
+        else:
+            self.vq_layer = self.model.get_layer("vq_bottleneck")
 
     def on_epoch_begin(self, epoch, logs=None):
-        vq_layer = self.model.get_layer("vq_bottleneck")
-
         if epoch < self.warmup_epochs:
             # Linear warmup
             current_weight = self.target_weight * (epoch / self.warmup_epochs)
         else:
             current_weight = self.target_weight
 
-        vq_layer.kl_weight.assign(current_weight)
+        self.vq_layer.kl_weight.assign(current_weight)
         print(f"\n[KL Annealing] Setting VQ KL Weight to {current_weight:.6f}")
+
+
+class VQReconstructionCallback(tf.keras.callbacks.Callback):
+    """
+    Visualizes Spherical VQ codebook utilization, epoch-to-epoch codebook drift,
+    empirical spike waveforms, and waveform_decoder reconstructions during training.
+    """
+
+    def __init__(
+        self,
+        val_dataset,
+        save_dir: str,
+        num_batches: int = 8,
+        plot_every_n_epochs: int = 2,
+        target_plot_group: int = 0,
+        log_to_wandb: bool = True,
+    ):
+        super().__init__()
+        self.val_dataset = val_dataset
+        self.save_dir = save_dir if save_dir is not None else "vq_recon_visuals"
+        self.num_batches = num_batches
+        self.plot_every_n_epochs = plot_every_n_epochs
+        self.target_plot_group = target_plot_group
+        self.log_to_wandb = log_to_wandb
+        self.prev_embeddings = {}
+        self._recon_probe = None
+        os.makedirs(self.save_dir, exist_ok=True)
+
+    def _get_recon_probe(self):
+        if self._recon_probe is not None:
+            return self._recon_probe
+        # Locate spike_reconstruction tensor if waveform autoencoder is enabled
+        recon_tensor = None
+        for layer in self.model.layers:
+            if layer.name == "spike_reconstruction":
+                recon_tensor = layer.output
+                break
+        if recon_tensor is None:
+            for out in self.model.outputs:
+                if "spike_reconstruction" in out.name:
+                    recon_tensor = out
+                    break
+        if recon_tensor is not None:
+            self._recon_probe = tf.keras.Model(
+                inputs=self.model.inputs, outputs=recon_tensor
+            )
+        return self._recon_probe
+
+    def _extract_vq_and_recons(self):
+        processor = next(
+            l for l in self.model.layers if "spike_sequence_processor" in l.name.lower()
+        )
+        encoder = processor.spike_encoder
+        n_groups = encoder.params.nGroups
+        n_words = encoder.vq_layers[0].num_embeddings
+        expected_inputs = {inp.name for inp in self.model.inputs}
+        recon_probe = self._get_recon_probe()
+
+        all_vq = {g: [] for g in range(n_groups)}
+        all_wf = {g: [] for g in range(n_groups)}
+        all_recon = {g: [] for g in range(n_groups)}
+
+        for i, (xb, _) in enumerate(self.val_dataset):
+            if i >= self.num_batches:
+                break
+
+            xb_in = {k: v for k, v in xb.items() if k in expected_inputs}
+            recon_seq = None
+            if recon_probe is not None:
+                # Shape: (B, max_nb_spikes, max_ch * 32)
+                recon_seq = (
+                    recon_probe(xb_in, training=False).numpy().astype(np.float32)
+                )
+
+            groups_np = xb_in["groups"].numpy() if "groups" in xb_in else None
+
+            for g in range(n_groups):
+                x_raw = xb_in[f"group{g}"]
+                batch_size, max_spikes, n_ch, time_bins = x_raw.shape
+                x_f32 = tf.cast(tf.reshape(x_raw, [-1, n_ch, time_bins]), tf.float32)
+
+                is_valid = tf.reduce_any(
+                    tf.not_equal(x_f32, 0.0), axis=[-2, -1], keepdims=True
+                )
+                valid_flat = tf.reshape(is_valid, [-1]).numpy()
+                if not np.any(valid_flat):
+                    continue
+
+                x_in = tf.cast(tf.where(is_valid, x_f32, 0.0), encoder.compute_dtype)
+                folded_mask = tf.reshape(is_valid, [-1])
+
+                # Exact forward pass matching updated SpikeEncoder
+                z = encoder.spikeNets[g](x_in, mask=folded_mask, training=False)
+                if hasattr(encoder, "amp_projs") and len(encoder.amp_projs) > g:
+                    ch_rms = tf.sqrt(tf.reduce_mean(tf.square(x_f32), axis=-1) + 1e-8)
+                    z = z + encoder.amp_projs[g](
+                        tf.cast(tf.math.log1p(ch_rms), encoder.compute_dtype)
+                    )
+                if hasattr(encoder, "pre_vq_bn") and len(encoder.pre_vq_bn) > g:
+                    z = encoder.pre_vq_bn[g](z, mask=folded_mask, training=False)
+
+                z_e = tf.math.l2_normalize(tf.cast(z, tf.float32), axis=-1)
+                e_norm = tf.math.l2_normalize(
+                    tf.cast(encoder.vq_layers[g].embeddings, tf.float32), axis=-1
+                )
+                sim = tf.matmul(z_e, e_norm, transpose_b=True)
+                local_idx = tf.argmax(sim, axis=-1).numpy()
+                global_idx = local_idx + (g * n_words)
+
+                all_vq[g].append(global_idx[valid_flat])
+                all_wf[g].append(x_f32.numpy()[valid_flat])
+
+                # Map sequence reconstructions back to group g's valid spikes
+                if (
+                    recon_seq is not None
+                    and groups_np is not None
+                    and f"indices{g}" in xb_in
+                ):
+                    idx_g = xb_in[f"indices{g}"].numpy()  # (B, max_nb_spikes)
+                    recon_g = np.zeros(
+                        (batch_size, max_spikes, n_ch, time_bins), dtype=np.float32
+                    )
+                    for b in range(batch_size):
+                        seq_mask = groups_np[b] == g
+                        slot_ids = idx_g[b, seq_mask]
+                        valid_slots = (slot_ids >= 0) & (slot_ids < max_spikes)
+                        rec_slices = recon_seq[b, seq_mask][valid_slots]
+                        recon_g[b, slot_ids[valid_slots]] = rec_slices[
+                            :, : n_ch * time_bins
+                        ].reshape(-1, n_ch, time_bins)
+                    all_recon[g].append(
+                        recon_g.reshape(-1, n_ch, time_bins)[valid_flat]
+                    )
+
+        for g in range(n_groups):
+            all_vq[g] = (
+                np.concatenate(all_vq[g], axis=0)
+                if all_vq[g]
+                else np.array([], dtype=int)
+            )
+            all_wf[g] = np.concatenate(all_wf[g], axis=0) if all_wf[g] else np.array([])
+            all_recon[g] = (
+                np.concatenate(all_recon[g], axis=0) if all_recon[g] else np.array([])
+            )
+
+        return all_vq, all_wf, all_recon, encoder
+
+    def on_epoch_end(self, epoch, logs=None):
+        ep = epoch + 1
+        processor = next(
+            l for l in self.model.layers if "spike_sequence_processor" in l.name.lower()
+        )
+        encoder = processor.spike_encoder
+        if not hasattr(encoder, "vq_layers") or len(encoder.vq_layers) == 0:
+            return
+
+        # Compute codebook drift every epoch
+        drifts = []
+        for g, vq in enumerate(encoder.vq_layers):
+            cur_e = tf.math.l2_normalize(
+                tf.cast(vq.embeddings, tf.float32), axis=-1
+            ).numpy()
+            if g in self.prev_embeddings:
+                drifts.append(
+                    float(
+                        np.mean(
+                            np.linalg.norm(cur_e - self.prev_embeddings[g], axis=-1)
+                        )
+                    )
+                )
+            self.prev_embeddings[g] = cur_e.copy()
+        mean_drift = float(np.mean(drifts)) if drifts else 0.0
+
+        if ep != 1 and (ep % self.plot_every_n_epochs != 0):
+            return
+
+        val_vq, val_wf, val_recon, encoder = self._extract_vq_and_recons()
+        n_groups = encoder.params.nGroups
+        n_words = encoder.vq_layers[0].num_embeddings
+        total_words = n_groups * n_words
+
+        has_recon = len(val_recon[self.target_plot_group]) > 0
+        n_rows = 3 if has_recon else 2
+        fig = plt.figure(figsize=(20, 4.2 * n_rows))
+        gs = fig.add_gridspec(n_rows, 6)
+
+        # Row 1: Codebook usage & perplexity per shank
+        ax_stack = fig.add_subplot(gs[0, :])
+        colors = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728"]
+        x_axis = np.arange(total_words)
+
+        for g in range(n_groups):
+            if len(val_vq[g]) == 0:
+                continue
+            counts = np.bincount(val_vq[g], minlength=total_words)
+            local_counts = counts[g * n_words : (g + 1) * n_words]
+            probs = local_counts / max(local_counts.sum(), 1)
+            perp = float(np.exp(-np.sum(probs * np.log(probs + 1e-12))))
+            active = int(np.sum(probs >= 0.005))
+            ax_stack.bar(
+                x_axis,
+                counts,
+                width=1.0,
+                color=colors[g % len(colors)],
+                alpha=0.85,
+                label=f"Shank {g} (active={active}/{n_words}, perp={perp:.1f})",
+            )
+            ax_stack.axvline(
+                (g + 1) * n_words - 0.5, color="black", linestyle="--", alpha=0.3
+            )
+
+        ax_stack.set_title(
+            f"Epoch {ep} — Independent Spherical VQ Codebooks (Mean Codebook Drift = {mean_drift:.4f})",
+            fontweight="bold",
+        )
+        ax_stack.set_xlim(-1, total_words + 1)
+        ax_stack.set_xlabel(
+            f"Global VQ Word Index ({n_groups} x {n_words} dictionaries)"
+        )
+        ax_stack.set_ylabel("Validation Spike Count")
+        ax_stack.legend(loc="upper right", ncol=2)
+        ax_stack.grid(axis="y", alpha=0.3)
+
+        # Rows 2 & 3: Top 6 words on target_plot_group (True vs Reconstructed Waveforms)
+        tg = self.target_plot_group
+        if len(val_vq[tg]) > 0:
+            counts = np.bincount(val_vq[tg], minlength=total_words)
+            top_words = np.argsort(-counts)[:6]
+
+            for i, word_idx in enumerate(top_words):
+                mask_w = val_vq[tg] == word_idx
+                spikes = val_wf[tg][mask_w]
+
+                ax_wf = fig.add_subplot(gs[1, i])
+                if len(spikes) > 0:
+                    mean_wf = np.mean(spikes, axis=0)
+                    std_wf = np.std(spikes, axis=0)
+                    for ch in range(mean_wf.shape[0]):
+                        ax_wf.plot(mean_wf[ch], label=f"Ch {ch}")
+                        ax_wf.fill_between(
+                            range(mean_wf.shape[1]),
+                            mean_wf[ch] - std_wf[ch],
+                            mean_wf[ch] + std_wf[ch],
+                            alpha=0.15,
+                        )
+                ax_wf.set_title(
+                    f"Shank {tg} Word #{word_idx} (n={len(spikes)})\nTrue Mean ± SD"
+                )
+                if i == 0:
+                    ax_wf.legend(loc="lower right", fontsize=7)
+
+                if has_recon:
+                    ax_rec = fig.add_subplot(gs[2, i])
+                    recs = val_recon[tg][mask_w]
+                    if len(recs) > 0 and len(spikes) > 0:
+                        mean_rec = np.mean(recs, axis=0)
+                        word_mse = float(np.mean((spikes - recs) ** 2))
+                        for ch in range(mean_rec.shape[0]):
+                            ax_rec.plot(mean_rec[ch], linestyle="--")
+                        ax_rec.set_ylim(ax_wf.get_ylim())
+                        ax_rec.set_title(f"Decoder Recon (MSE={word_mse:.3f})")
+
+        plt.tight_layout()
+        out_path = os.path.join(self.save_dir, f"vq_recon_epoch_{ep:02d}.png")
+        fig.savefig(out_path, dpi=130)
+
+        if self.log_to_wandb:
+            try:
+                import wandb
+
+                if wandb.run is not None:
+                    wandb.log({"vq_diagnostics": wandb.Image(out_path)}, step=ep)
+            except Exception:
+                pass
+
+        plt.close(fig)
+
+
+@keras.saving.register_keras_serializable(package="neuroencoders")
+class SpikeTokenDropout(tf.keras.layers.Layer):
+    """
+    Randomly drops valid spike tokens (and updates their boolean mask) during training.
+    Designed for Keras Functional API graphs.
+    """
+
+    def __init__(self, rate=0.20, **kwargs):
+        super().__init__(**kwargs)
+        self.rate = float(rate)
+        self.supports_masking = True
+
+    def call(self, inputs, training=None):
+        x, mask = inputs
+        if mask is None or self.rate <= 0.0 or training is None or training is False:
+            if mask is not None:
+                x._keras_mask = mask
+            return x, mask
+
+        def _drop_tokens():
+            keep = tf.random.uniform(tf.shape(mask)) >= self.rate
+            dropped_mask = tf.logical_and(mask, keep)
+            # Safety guard: never drop 100% of spikes in a non-empty window
+            has_remaining = tf.reduce_any(dropped_mask, axis=-1, keepdims=True)
+            final_mask = tf.where(has_remaining, dropped_mask, mask)
+            x_masked = x * tf.cast(tf.expand_dims(final_mask, axis=-1), x.dtype)
+            x_masked._keras_mask = final_mask
+            return x_masked, final_mask
+
+        def _keep_tokens():
+            x._keras_mask = mask
+            return x, mask
+
+        if isinstance(training, bool):
+            return _drop_tokens() if training else _keep_tokens()
+        return tf.cond(tf.cast(training, tf.bool), _drop_tokens, _keep_tokens)
+
+    def compute_output_shape(self, input_shape):
+        return input_shape[0], input_shape[1]
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({"rate": self.rate})
+        return config
 
 
 def get_k_steps_params(winMS):
@@ -6856,13 +8189,13 @@ def get_k_steps_params(winMS):
         stride: int: The stride for the MultiTokenSpatialDensityHead, expressed in dataset stride (depends on the number of windows). If winMS is 108, the sliding is 27ms, if 252 it is 63. For example, a stride of 1 means every frame is used, while a stride of 2 means every other frame is used.
     """
     if winMS == 108:
-        return 5, 1
+        return 4, 1
     elif winMS == 252:
-        return 8, 1
+        return 6, 1
     elif winMS == 504:
         return 10, 2
     else:
-        return 1, 1
+        return 2, 1
 
 
 # Register custom layers and losses for Keras serialization
@@ -6927,3 +8260,5 @@ keras_utils.get_custom_objects()["MultiTokenSpatialDensityHead"] = (
     MultiTokenSpatialDensityHead
 )
 keras_utils.get_custom_objects()["AnatomicalEmbedding"] = AnatomicalEmbedding
+keras_utils.get_custom_objects()["SpikeTokenDropout"] = SpikeTokenDropout
+keras_utils.get_custom_objects()["VQReconstructionCallback"] = VQReconstructionCallback

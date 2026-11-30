@@ -5,7 +5,7 @@ import os
 import platform
 import subprocess
 import warnings
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 from warnings import warn
 
 import dill as pickle
@@ -25,7 +25,14 @@ from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from pynapple import IntervalSet, Ts, Tsd, TsdFrame, compute_mutual_information
+from pynapple import (
+    IntervalSet,
+    Ts,
+    Tsd,
+    TsdFrame,
+    compute_mutual_information,
+    compute_perievent,
+)
 from scipy import stats
 from scipy.ndimage import gaussian_filter, gaussian_filter1d
 from scipy.stats import binned_statistic_2d, sem, zscore
@@ -47,7 +54,7 @@ from neuroencoders.simpleBayes.decode_bayes import (
 from neuroencoders.utils.PlaceField_dB import _run_place_field_analysis
 from neuroencoders.utils.global_classes import (
     MAZE_COORDS,
-    ZONEDEF,
+    PHASE_MAPPING,
     ZONELABELS,
     DataHelper,
     Project,
@@ -56,6 +63,7 @@ from neuroencoders.utils.global_classes import (
     _compute_tuning_curves_for_result,
     gaussian_filter_nan,
     is_in_zone,
+    topological_smooth,
 )
 from neuroencoders.utils.viz_params import (
     ALL_STIMS_COLOR,
@@ -145,8 +153,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
 
             sleep_timeWindows = timeWindows.copy()
-            if 36 not in sleep_timeWindows:
-                sleep_timeWindows.append(36)
+            if 36 not in sleep_timeWindows and not any(
+                "36" in str(tw) for tw in sleep_timeWindows
+            ):
+                sleep_timeWindows.append(f"36_by_{str(sleep_timeWindows[0])}")
 
             self.sleepFigures = PaperFiguresSleep(
                 self.projectPath,
@@ -338,16 +348,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 os.path.join(self.projectPath.folder, "nnSWR.mat"), "r"
             ) as f:
                 ripples = f.root.ripple[:, :].transpose()
-        ripple_timestamps = ripples[:, ripCol]
-        ripple_timestamps_float = ripple_timestamps.astype(dtype=np.float64)[:, None]
+        # Wrap all ripples into a Pynapple Ts object
+        all_rip_ts = Ts(t=ripples[:, ripCol].astype(np.float64))
 
         timesRipples = {}
         idCloseRipples = {}
         idCloseRipplesInWake = {}
         timeDistToRipples = {}
-
-        rippleTimeJ = pykeops.numpy.Vj(ripple_timestamps_float)
-        rippleTimeI = pykeops.numpy.Vi(ripple_timestamps_float)
 
         for suffix in list(self.suffixes):
             phase_data = self.resultsNN_phase.get(suffix, {})
@@ -359,7 +366,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 or sess_times_list[0] is None
             ):
                 self.logger.warning(
-                    f"No results found for suffix {suffix}. Skipping ripple analysis for this phase."
+                    f"No results found for suffix {suffix}. Skipping ripple analysis."
                 )
                 self.suffixes.remove(suffix)
                 continue
@@ -370,32 +377,57 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             timeDistToRipples[suffix] = []
 
             for i in range(len(self.timeWindows)):
-                # Static ripple data assignment (no need to slice inside loop)
-                timesRipples[suffix].append(ripple_timestamps)
+                sess_times = np.asarray(sess_times_list[i], dtype=np.float64)
+                if len(sess_times) == 0:
+                    timesRipples[suffix].append(np.array([]))
+                    idCloseRipples[suffix].append(np.array([], dtype=int))
+                    idCloseRipplesInWake[suffix].append(np.array([], dtype=int))
+                    timeDistToRipples[suffix].append(np.array([]))
+                    continue
 
-                sess_times = sess_times_list[i]
-                sess_times_float = sess_times.astype(dtype=np.float64)[:, None]
-
-                # PyKeOps matrix calculations
-                predTimeVi = pykeops.numpy.Vi(sess_times_float)
-                closest_idx = ((predTimeVi - rippleTimeJ).abs().argmin(axis=0))[:, 0]
-                idCloseRipples[suffix].append(closest_idx)
-
-                # Filter ripple indices within tracking epochs (Wake)
-                wake_mask = inEpochsMask(
-                    ripple_timestamps,
-                    [np.min(sess_times), np.max(sess_times)],
+                # 1. Define current epoch and isolate epoch ripples with pynapple
+                epoch_interval = IntervalSet(
+                    start=sess_times[0] - 2.0, end=sess_times[-1] + 2.0
                 )
-                idCloseRipplesInWake[suffix].append(closest_idx[wake_mask])
+                strict_interval = IntervalSet(start=sess_times[0], end=sess_times[-1])
 
-                # Distance calculation using inverse KeOps vector mapping
-                predTimeVj = pykeops.numpy.Vj(sess_times_float)
-                min_distances = ((predTimeVj - rippleTimeI).abs().min(axis=0))[:, 0]
+                phase_rip_ts = all_rip_ts.restrict(epoch_interval)
+                phase_rip_times = phase_rip_ts.t
+
+                timesRipples[suffix].append(phase_rip_times)
+
+                if len(phase_rip_times) == 0:
+                    timeDistToRipples[suffix].append(np.full_like(sess_times, np.nan))
+                    idCloseRipples[suffix].append(np.array([], dtype=int))
+                    idCloseRipplesInWake[suffix].append(np.array([], dtype=int))
+                    continue
+
+                # 2. PyKeOps distance restricted to phase ripples
+                sess_times_2d = sess_times[:, None]
+                phase_rip_2d = phase_rip_times[:, None]
+
+                predTimeVi = pykeops.numpy.Vi(sess_times_2d)
+                rippleTimeJ = pykeops.numpy.Vj(phase_rip_2d)
+
+                # Distance: for each sess_time (axis=1 reduction), min distance across phase ripples
+                dist_matrix = (predTimeVi - rippleTimeJ).abs()
+                min_distances = dist_matrix.min(axis=1)[:, 0]
                 timeDistToRipples[suffix].append(min_distances)
 
-        # 5. Output and Cache
+                # 3. Nearest timestep index for each ripple (axis=1 reduction over time)
+                predTimeVj = pykeops.numpy.Vj(sess_times_2d)
+                rippleTimeI = pykeops.numpy.Vi(phase_rip_2d)
+
+                rip_to_time_matrix = (rippleTimeI - predTimeVj).abs()
+                closest_time_idx = rip_to_time_matrix.argmin(axis=1)[:, 0]
+                idCloseRipples[suffix].append(closest_time_idx)
+
+                # Strict wake-only mask
+                strict_mask = phase_rip_ts.in_interval(strict_interval)
+                idCloseRipplesInWake[suffix].append(closest_time_idx[strict_mask])
+
         self.ripples = {
-            "times": ripple_timestamps,
+            "times": all_rip_ts.t,
             "idCloseRipples": idCloseRipples,
             "idCloseRipplesInWake": idCloseRipplesInWake,
             "timeDistToRipples": timeDistToRipples,
@@ -412,7 +444,9 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             return None
         try:
             data = pd.read_csv(filepath).to_numpy()[:, 1:]
-            return np.array(data, dtype=dtype)
+            return np.array(
+                data, dtype=dtype if "times" not in prefix.lower() else np.float64
+            )
         except Exception as e:
             self.logger.warning(f"Error loading {filepath}: {e}")
             return None
@@ -440,7 +474,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 suffixes.remove("_full_pre")
             suffixes.append("_full_pre")
 
-        self.suffixes = suffixes
+        self.suffixes = list(set(suffixes))
+        self.suffixes.sort(
+            key=lambda x: (
+                PHASE_MAPPING[x.strip("_")] if x.strip("_") in PHASE_MAPPING else 99
+            )
+        )
         return suffixes
 
     def _update_full_pre_dict(
@@ -448,11 +487,11 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
     ):
         """Helper to create _full_pre results in a dictionary by concatenating _training and _pre."""
         if "_full_pre" in results_dict and not redo:
-            return
+            return results_dict
 
         # We need existence of training and pre to continue
         if "_training" not in results_dict or "_pre" not in results_dict:
-            return
+            return results_dict
 
         time_source_dict = (
             reference_times_dict if reference_times_dict is not None else results_dict
@@ -467,7 +506,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 or results_dict["_pre"][key] is None
                 or len(results_dict["_training"][key]) == 0
                 or len(results_dict["_pre"][key]) == 0
+                or key
+                == "timeNN"  # if we are in bayes, timeNN is here as a ref but should not be used
             ):
+                print(
+                    f"will skip key {key} for _full_pre creation due to missing or empty data."
+                )
                 continue
 
             for idWin in range(len(results_dict["_training"][key])):
@@ -512,9 +556,16 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 )
                 final_mask = np.concat([train_in_pre, pre_in_pre]).astype(bool)
 
-                results_dict["_full_pre"][key][idWin] = np.concatenate(
-                    [val_train, val_pre]
-                )[final_mask]
+                try:
+                    results_dict["_full_pre"][key][idWin] = np.concatenate(
+                        [val_train, val_pre]
+                    )[final_mask]
+                except IndexError as e:
+                    warnings.warn(
+                        f"IndexError while updating _full_pre for key {key} and window {idWin}: {e}. Skipping this window. This is probably due to a mismatch between NN data and Bayes data. Please check your data consistency."
+                    )
+                    del results_dict["_full_pre"][key]
+
         return results_dict
 
     def add_full_pre_results(self, redo=False, which="ann"):
@@ -563,7 +614,6 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 self.resultsBayes_phase_pkl = self._update_full_pre_dict(
                     self.resultsBayes_phase_pkl,
                     redo=redo,
-                    reference_times_dict=self.resultsNN_phase,
                 )
 
     def _extract_bayes_spike_counts(self, times, ws):
@@ -599,11 +649,18 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 f"Results for suffix {suffix} not found in resultsNN_phase. Cannot perform fallback Bayesian test."
             )
             return
-        timesToPredict = self.resultsNN_phase[suffix]["times"][i][:, np.newaxis].astype(
-            np.float64
-        )
-        useTrain = kwargs.get("useTrain", suffix != f"_{self.suffix.strip('_')}")
-        useTest = kwargs.get("useTest", suffix != "_training")
+
+        # Inside _perform_bayes_test_fallback(self, suffix, ws, i, kwargs):
+        if suffix == "_training":
+            useTrain, useTest = True, False
+            timesToPredict = self.resultsNN_phase[suffix]["times"][i]
+        elif suffix == self.suffix:
+            useTrain, useTest = False, True
+            timesToPredict = self.resultsNN_phase[suffix]["times"][i]
+        else:  # "_cond", "_post", "_hab", "_extinct", etc.
+            useTrain, useTest = False, False
+            timesToPredict = self.resultsNN_phase[suffix]["times"][i]
+
         print(
             f"performing bayesian test with bayes matrices for window {ws}ms, useTrain={useTrain}, useTest={useTest}"
         )
@@ -808,6 +865,11 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                                     if "latent" not in k and "logits" not in k
                                 ],
                             )
+                            if (
+                                kwargs.get("keys_to_load", None) is not None
+                                and kwargs.get("keys_to_load", None) == "all"
+                            ):
+                                keys_to_load = list(loaded_h5.keys())
                             if not isinstance(keys_to_load, list):
                                 keys_to_load = [keys_to_load]
                             for key in keys_to_load:
@@ -954,7 +1016,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 kwargs["redo"] = True
                 self._create_decoding_bayes_matrices(**kwargs)
 
-        if not hasattr(self, "suffixes"):
+        if suffixes is not None or not hasattr(self, "suffixes"):
             self._prepare_suffixes(
                 suffixes,
                 add_training=kwargs.get("add_training", True),
@@ -966,7 +1028,9 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         for suffix in self.suffixes:
             if suffix == "_full_pre":
                 if kwargs.get("add_full_pre", False):
-                    self.add_full_pre_results(which="bayes")
+                    self.add_full_pre_results(
+                        which="bayes", redo=kwargs.get("redo", False)
+                    )
                 continue
             phase_results = {
                 "lPredPos": [],
@@ -982,8 +1046,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             resultsBayes_phase_pkl = {}
 
             for i, ws in enumerate(self.timeWindows):
-                l_pred = self._load_csv_result(
-                    base_results_path, ws, "bayes_linearPred", suffix
+                l_pred = (
+                    None
+                    if kwargs.get("redo", False)
+                    else self._load_csv_result(
+                        base_results_path, ws, "bayes_linearPred", suffix
+                    )
                 )
                 if l_pred is not None:
                     phase_results["lPredPos"].append(l_pred.flatten())
@@ -1243,29 +1311,73 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
         return im, cb_label
 
+    def compute_linear_tuning_curves_order(
+        self,
+        lin_place_fields: List[np.ndarray] | np.ndarray,
+        bin_edges: np.ndarray,
+        sort_map: Optional[np.ndarray] = None,
+        list_neurons: Optional[List[int] | np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Based on the linear tuning curves, compute an ordering of the neurons to plot them in a more interpretable way. If sort_map is provided, use it directly as the order. Otherwise, compute the preferred linear position for each neuron and sort by that. If list_neurons is provided, only keep those neurons in the final order and place fields.
+
+        Args:
+            lin_place_fields (list of np.ndarray): List of linear tuning curves for each neuron.
+            bin_edges (np.ndarray): Edges of the bins used for the linear tuning curves.
+            sort_map (list of int, optional): Predefined order of neuron indices. If None, the order will be computed based on preferred linear positions.
+            list_neurons (list of int, optional): List of neuron indices to include in the final order. If None, all neurons will be included.
+
+        Returns:
+            ordered_lin_place_fields (np.ndarray): Linear tuning curves ordered according to the computed or provided sort_map.
+            linear_pos_argsort (list of int): The order of neuron indices used for sorting.
+        """
+
+        if sort_map is None:
+            # Call the shared smooth ordering method
+            _, linear_pos_argsort = self._get_preferred_positions(
+                lin_place_fields, bin_edges
+            )
+        else:
+            linear_pos_argsort = sort_map
+
+        if list_neurons is not None:
+            lin_place_fields = np.array(lin_place_fields)[list_neurons]
+
+        ordered_lin_place_fields = np.array(lin_place_fields)[linear_pos_argsort]
+
+        return ordered_lin_place_fields, np.array(linear_pos_argsort)
+
     def fig_example_XY(self, timeWindow, suffix=None, phase=None, block=False):
         idWindow = self.timeWindows.index(timeWindow)
         fig, ax = plt.subplots(2, 2, sharex=True, sharey=True)
+        if phase is not None:
+            if phase.startswith("_"):
+                suffix = phase
+                phase = phase.strip("_")
+            else:
+                suffix = f"_{phase}"
         suffix = f"_{phase}" if phase is not None else (suffix or self.suffix)
 
-        time = self.resultsNN_phase[suffix]["times"][idWindow]
-        true_pos = self.resultsNN_phase[suffix]["featureTrue"][idWindow]
+        timeNN = self.resultsNN_phase[suffix]["times"][idWindow]
+        true_posNN = self.resultsNN_phase[suffix]["featureTrue"][idWindow]
+        timeBayes = self.resultsBayes_phase[suffix]["times"][idWindow]
+        true_posBayes = self.resultsBayes_phase[suffix]["featureTrue"][idWindow]
         nn_pred = self.resultsNN_phase[suffix]["featurePred"][idWindow]
         bayes_pred = self.resultsBayes_phase[suffix]["featurePred"][idWindow]
 
         for idim, label in enumerate(["X", "Y"]):
             self._plot_prediction(
                 ax[idim, 0],
-                time,
-                true_pos[:, idim],
+                timeNN,
+                true_posNN[:, idim],
                 nn_pred[:, idim],
                 self.cm(12 + idWindow),
                 f"{timeWindow} ms",
             )
             self._plot_prediction(
                 ax[idim, 1],
-                time,
-                true_pos[:, idim],
+                timeBayes,
+                true_posBayes[:, idim],
                 bayes_pred[:, idim],
                 self.cm(idWindow),
                 f"{timeWindow} ms",
@@ -1291,14 +1403,16 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
 
         for i, ws in enumerate(self.timeWindows):
-            time = self.resultsNN_phase[suffix]["times"][i]
-            true_pos = self.resultsNN_phase[suffix]["linearTrue"][i]
+            timeNN = self.resultsNN_phase[suffix]["times"][i]
+            true_posNN = self.resultsNN_phase[suffix]["linearTrue"][i]
             nn_pred = self.resultsNN_phase[suffix]["linearPred"][i]
+            timeBayes = self.resultsBayes_phase[suffix]["times"][i]
+            true_posBayes = self.resultsBayes_phase[suffix]["linearTrue"][i]
             bayes_pred = self.resultsBayes_phase[suffix]["linearPred"][i]
 
             # Neural Network plot
             self._plot_prediction(
-                ax[i, 0], time, true_pos, nn_pred, self.cm(12 + i), f"{ws} ms"
+                ax[i, 0], timeNN, true_posNN, nn_pred, self.cm(12 + i), f"{ws} ms"
             )
             title_nn = (
                 f"Neural network decoder \n {ws} window" if i == 0 else f"{ws} window"
@@ -1309,7 +1423,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
             # Bayesian plot
             self._plot_prediction(
-                ax[i, 1], time, true_pos, bayes_pred, self.cm(i), f"{ws} ms"
+                ax[i, 1], timeBayes, true_posBayes, bayes_pred, self.cm(i), f"{ws} ms"
             )
             title_bayes = (
                 f"Bayesian decoder \n {ws} window" if i == 0 else f"{ws} window"
@@ -1391,7 +1505,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 )
             )
 
-        return np.mean(distMean)
+        return np.nanmean(distMean)
 
     def summary_behavior(
         self,
@@ -1498,14 +1612,14 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 continue  # skip empty sessions
 
             # 2. Occupancy Calculation and Z-Test for Proportions
-            shock_mask = is_in_zone(pos, ZONEDEF[ZONELABELS.index("Shock")])
-            safe_mask = is_in_zone(pos, ZONEDEF[ZONELABELS.index("Safe")])
+            shock_mask = is_in_zone(pos, self.ZONEDEF[ZONELABELS.index("Shock")])
+            safe_mask = is_in_zone(pos, self.ZONEDEF[ZONELABELS.index("Safe")])
 
             shock_zone = DataHelper.create_zone_polygon_from_borders(
-                ZONEDEF[ZONELABELS.index("Shock")]
+                self.ZONEDEF[ZONELABELS.index("Shock")]
             )
             safe_zone = DataHelper.create_zone_polygon_from_borders(
-                ZONEDEF[ZONELABELS.index("Safe")]
+                self.ZONEDEF[ZONELABELS.index("Safe")]
             )
 
             shock_count = np.sum(shock_mask)
@@ -1526,13 +1640,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
             if extended_zone:
                 safe_mask_extended = safe_mask | is_in_zone(
-                    pos, ZONEDEF[ZONELABELS.index("SafeCenter")]
+                    pos, self.ZONEDEF[ZONELABELS.index("SafeCenter")]
                 )
                 safe_zone_extended = unary_union(
                     [
                         safe_zone,
                         DataHelper.create_zone_polygon_from_borders(
-                            ZONEDEF[ZONELABELS.index("SafeCenter")]
+                            self.ZONEDEF[ZONELABELS.index("SafeCenter")]
                         ),
                     ]
                 )
@@ -1724,9 +1838,41 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
             map_ax.set_title(f"{sess_name}")
             if sess_name.lower() == "cond":
-                map_ax.set_title(f"{sess_name} (n_stims = {np.sum(stim_mask)})")
+                map_ax.set_title(rf"{sess_name} ($n_{{stims}} = {np.sum(stim_mask)}$)")
             if sess_name.lower() == "post" or sess_name.lower() == "extinction":
-                map_ax.set_title(f"{sess_name} (n_sess = {len(sess_time)})")
+                map_ax.set_title(rf"{sess_name} ($n_{{sess}} = {len(sess_time)}$)")
+            if (
+                sess_name.lower() == "cond"
+                or sess_name.lower() == "post"
+                or sess_name.lower() == "extinction"
+            ):
+                try:
+                    lat_pre = DataHelper.get_first_entry_latency(
+                        session_type="TestPre", max_duration=600
+                    )
+                    lat_post = DataHelper.get_first_entry_latency(
+                        session_type=sess_name,
+                        max_duration=600,
+                        num_sess=num_sess_post if sess_name.lower() != "cond" else None,
+                    )
+                    occ_pre = DataHelper.get_zone_occupancy(
+                        session_type="TestPre",
+                    )
+                    occ_post = DataHelper.get_zone_occupancy(
+                        session_type=sess_name,
+                        num_sess=num_sess_post if sess_name.lower() != "cond" else None,
+                    )
+                    delta_lat = lat_post - lat_pre
+                    delta_occ = (
+                        (occ_post - occ_pre) / occ_pre if occ_pre != 0 else np.nan
+                    )
+                    map_ax.set_title(rf"""
+{sess_name} ($n_{{sess}} = {len(sess_time)}$)
+    $\Delta_{{lat}} = {delta_lat:.2f}s$
+    $\Delta_{{occ}} = {delta_occ * 100:.1f}\%$
+                                        """)
+                except KeyError:
+                    pass
             map_ax.set_aspect("equal", adjustable="box")
             map_ax.set_xlim(0, 1)
             map_ax.set_ylim(0, 1)
@@ -1842,7 +1988,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if show:
             # Final layout adjustments
             fig.suptitle(
-                f"Behavioral Analysis Summary: Occupancy Maps per Session ({os.path.basename(self.projectPath.baseName)})",
+                f"{os.path.basename(self.projectPath.baseName)}",
             )
             if (
                 fig.get_tight_layout() is None
@@ -1967,15 +2113,16 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             freeze_here = freeze_epochs.intersect(sess_time).drop_short_intervals(0.5)
             pos_tsd_here = pos_tsd.restrict(sess_time)
-            pct_freeze = freeze_here.tot_length() / sess_time.tot_length()
-            pct_freeze_slow = (
+            duration_freeze = freeze_here.tot_length()
+            pct_freeze = duration_freeze / sess_time.tot_length()
+            ratio_slow_fast = (
                 slow_breathing_epochs.intersect(sess_time).tot_length()
-                / freeze_here.tot_length()
+                / fast_breathing_epochs.intersect(sess_time).tot_length()
             )
-            pct_freeze_fast = (
-                fast_breathing_epochs.intersect(sess_time).tot_length()
-                / freeze_here.tot_length()
-            )
+            dur_slow = slow_breathing_epochs.intersect(sess_time).tot_length()
+            pct_freeze_slow = dur_slow / freeze_here.tot_length()
+            dur_fast = fast_breathing_epochs.intersect(sess_time).tot_length()
+            pct_freeze_fast = dur_fast / freeze_here.tot_length()
             freeze_map = pos_tsd_here.restrict(freeze_here).data()
             freeze_bins, xedges, yedges = np.histogram2d(
                 freeze_map[:, 0],
@@ -1985,8 +2132,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 density=True,
             )
             sigma = (1.5, 1.5)
-            freeze_map_smooth = gaussian_filter_nan(freeze_bins.T, sigma=sigma)
-            freeze_map_smooth[~self.get_allowed_mask_for_bin_size(40, 40)] = np.nan
+            allowed = self.get_allowed_mask_for_bin_size(40, 40)
+            freeze_map_smooth = topological_smooth(freeze_bins.T, allowed, iterations=7)
+            # freeze_map_smooth = gaussian_filter_nan(freeze_bins.T, sigma=sigma)
+            # freeze_map_smooth[~self.get_allowed_mask_for_bin_size(40, 40)] = np.nan
 
             map_ax = map_axs[i]
             map_ax.imshow(
@@ -2002,15 +2151,16 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 lw=2,
                 zorder=2,
             )
-            map_ax.set_title(f"{sess_name}\n (freeze: {pct_freeze:.2%})")
+            map_ax.set_title(f"{sess_name}\n (ratio slow/fast: {ratio_slow_fast:.2f})")
 
             hist_ax = hist_axs[i]
+            if i != 0:
+                hist_ax.sharey(hist_axs[0])
             hist_ax.bar(
-                ["Slow", "Fast"],
-                [pct_freeze_slow, pct_freeze_fast],
+                ["Dur Slow", "Dur Fast"],
+                [dur_slow, dur_fast],
                 color=[SAFE_COLOR, SHOCK_COLOR],
             )
-            hist_ax.set_ylim(0, 1)
 
     def error_map(
         self,
@@ -2158,7 +2308,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         timeWindow: int,
         DataHelper: DataHelper,
         suffix: Optional[str] = None,
-        open: bool = True,
+        open: bool = False,
         dimOutput: int = 1,
         **kwargs,
     ):
@@ -2180,7 +2330,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         print(f"Generating PDF at: {save_path}")
 
         # Compute Entropy Threshold from Training Data
-        thresh_entropy = self._get_entropy_threshold(idWindow, kwargs)
+        thresh_entropy = self._get_entropy_threshold(idWindow, **kwargs)
 
         # Define consistent figure geometry across pages for homogeneous PDF output.
         self.PDF_FIGSIZE = tuple(kwargs.get("pdf_figsize", (12, 16)))
@@ -2235,14 +2385,14 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             except Exception as e:
                 print(f"Could not open PDF: {e}")
 
-    def _get_entropy_threshold(self, idWindow, kwargs):
+    def _get_entropy_threshold(self, idWindow, metric="entropy", **kwargs):
         try:
-            train_entropy = self.resultsNN_phase["_training"]["predLoss"][idWindow]
+            train_entropy = self.resultsNN_phase["_training"][metric][idWindow]
             if train_entropy is not None:
                 return np.percentile(train_entropy, kwargs.get("threshold", 20))
         except KeyError:
             print(
-                "Warning: No training entropy found. Certainty plots will be skipped or empty."
+                f"Warning: No training {metric} found. Certainty plots will be skipped or empty."
             )
         return None
 
@@ -2467,10 +2617,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             plt.show()
         plt.close(fig1_bis)
 
-    def _plot_correlation_scatter(self, suff, idWindow, ax=None, show_legend=False):
+    def _plot_correlation_scatter(
+        self, suff, idWindow, metric="entropy", ax=None, show_legend=False
+    ):
         if (
             self.resultsNN_phase[suff]["linearPred"][idWindow] is None
-            or self.resultsNN_phase[suff]["predLoss"][idWindow] is None
+            or self.resultsNN_phase[suff][metric][idWindow] is None
         ):
             return
 
@@ -2483,7 +2635,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             - self.resultsNN_phase[suff]["linearTrue"][idWindow]
         )
         entropy = self.resultsNN_phase[suff]["entropy"][idWindow]
-        maxp = self.resultsNN_phase[suff]["predLoss"][idWindow]
+        maxp = self.resultsNN_phase[suff][metric][idWindow]
 
         saut = 40
         ax.plot(
@@ -2554,16 +2706,16 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 - self.resultsNN_phase[suff]["linearTrue"][idWindow]
             )
             speed_mask = self.resultsNN_phase[suff]["speedMask"][idWindow]
-            entropy = self.resultsNN_phase[suff]["predLoss"][idWindow]
+            entropy = self.resultsNN_phase[suff]["entropy"][idWindow]
             uniform_predictions = np.random.uniform(
-                low=np.min(self.resultsNN_phase[suff]["linearTrue"][idWindow]),
-                high=np.max(self.resultsNN_phase[suff]["linearTrue"][idWindow]),
+                low=np.nanmin(self.resultsNN_phase[suff]["linearTrue"][idWindow]),
+                high=np.nanmax(self.resultsNN_phase[suff]["linearTrue"][idWindow]),
                 size=len(lin_err),
             )
             chance_err = np.abs(
                 uniform_predictions - self.resultsNN_phase[suff]["linearTrue"][idWindow]
             )
-            chance_level.append(np.mean(chance_err))
+            chance_level.append(np.nanmean(chance_err))
 
             for cond_name, use_speed, thresh in conditions_box:
                 mask = np.ones(len(lin_err), dtype=bool)
@@ -2591,7 +2743,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             colors_box,
             phase_box,
             cond_box,
-            np.mean(chance_level),
+            np.nanmean(chance_level),
         )
 
     def _plot_oversampling_summary(
@@ -2992,8 +3144,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if len(timeStepsPred) > 1:
             # Estimate sampling rate from time differences
             time_diffs = np.diff(timeStepsPred)
-            if len(time_diffs) > 0 and np.mean(time_diffs) > 0:
-                sampling_rate = 1.0 / np.mean(time_diffs)
+            if len(time_diffs) > 0 and np.nanmean(time_diffs) > 0:
+                sampling_rate = 1.0 / np.nanmean(time_diffs)
                 window_samples = max(1, int(window_seconds * sampling_rate))
             else:
                 window_samples = max(1, int(len(timeStepsPred) * 0.1))
@@ -3013,7 +3165,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         max_window_start = 0
 
         for start_idx in range(len(speed_numeric) - window_samples + 1):
-            window_mean_speed = np.mean(
+            window_mean_speed = np.nanmean(
                 speed_numeric[start_idx : start_idx + window_samples]
             )
             if window_mean_speed > max_mean_speed:
@@ -3193,7 +3345,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             target = "pos"
 
         with_hist_distribution = kwargs.get("with_hist_distribution", True)
-        window_seconds = kwargs.get("max_speed_window_seconds", 30)
+        window_seconds = kwargs.get("max_speed_window_seconds", 45)
+        idx_pred = kwargs.get(
+            "idx_pred", None
+        )  # if multi token, allows us to slide through the predictions and chose which one to plot (default is center token)
 
         all_conditions = [
             ("All Preds", False, None),
@@ -3207,23 +3362,45 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             # Use real timestamps if available to show time in seconds
             if hasattr(self, "behaviorData") and "positionTime" in self.behaviorData:
                 try:
-                    timeStepsPred = self.behaviorData["positionTime"][posIndex]
+                    # timeStepsPred = self.behaviorData["positionTime"][posIndex]
+                    timeStepsPred = self.resultsNN_phase[
+                        suffix
+                    ][
+                        "times"
+                    ][
+                        idWindow
+                    ]  # we force official times, this way we remove the not so nice vertical bar when losing tracking
                 except Exception:
                     timeStepsPred = self.resultsNN_phase[suffix]["times"][idWindow]
             else:
                 timeStepsPred = self.resultsNN_phase[suffix]["times"][idWindow]
             speedMask = self.resultsNN_phase[suffix]["speedMask"][idWindow]
-            entropy = self.resultsNN_phase[suffix]["predLoss"][idWindow]
+            entropy = self.resultsNN_phase[suffix]["entropy"][idWindow]
 
             if dimOutput == 1:
                 pos = self.resultsNN_phase[suffix]["linearTrue"][idWindow]
                 inferring = self.resultsNN_phase[suffix]["linearPred"][idWindow]
+                if idx_pred is not None:
+                    self.load_data(load_pickle=True, keys_to_load=["pos_2d_k"])
+                    inferring = self.l_function(
+                        self.resultsNN_phase_pkl[suffix]["pos_2d_k"][idWindow][
+                            :, idx_pred, :2
+                        ]
+                    )[1]
+                    print(f"Using idx_pred={idx_pred} for 1D inferring in {suffix}")
+
                 training_data = self.resultsNN_phase["_training"]["linearTrue"][
                     idWindow
                 ]
             elif dimOutput == 2:
                 pos = self.resultsNN_phase[suffix]["featureTrue"][idWindow][:, :2]
                 inferring = self.resultsNN_phase[suffix]["featurePred"][idWindow][:, :2]
+                if idx_pred is not None:
+                    self.load_data(load_pickle=True, keys_to_load=["pos_2d_k"])
+                    inferring = self.resultsNN_phase_pkl[suffix]["pos_2d_k"][idWindow][
+                        :, idx_pred, :2
+                    ]
+                    print(f"Using idx_pred={idx_pred} for 2D inferring in {suffix}")
                 training_data = self.resultsNN_phase["_training"]["featureTrue"][
                     idWindow
                 ][:, :2]
@@ -3238,6 +3415,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             # Pre-fetch linear position data once
             linpos = self.resultsNN_phase[suffix]["linearTrue"][idWindow]
             linpred = self.resultsNN_phase[suffix]["linearPred"][idWindow]
+            if idx_pred is not None:
+                self.load_data(load_pickle=True, keys_to_load=["pos_2d_k"])
+                linpred = self.l_function(
+                    self.resultsNN_phase_pkl[suffix]["pos_2d_k"][idWindow][
+                        :, idx_pred, :2
+                    ]
+                )[1]
 
             # Find the max speed window with maximum mean speed
             max_speed_mask = self._get_max_speed_window_mask(
@@ -3428,7 +3612,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         mean_error = np.nan
         median_error = np.nan
         if len(masked_error) > 0:
-            mean_error = np.mean(masked_error)
+            mean_error = np.nanmean(masked_error)
             median_error = np.median(masked_error)
 
         text = (
@@ -3455,7 +3639,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             4,
             3,
             figure=bayesian_page,
-            height_ratios=[0.08, 1.0, 0.08, 1.0],
+            height_ratios=[0.06, 1.0, 0.06, 1.0],
         )
         cax_train = bayesian_page.add_subplot(gs_bayes[0, 1:3])
         cax_pred = bayesian_page.add_subplot(gs_bayes[2, 1:3])
@@ -3469,17 +3653,6 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 self._create_decoding_bayes_matrices(
                     winMS=timeWindow, suffix="_training"
                 )
-                self.bayesian_neurons_summary(
-                    fig=bayesian_page,
-                    axs=bayesian_axs,
-                    cax_train=cax_train,
-                    cax_pred=cax_pred,
-                    show=False,
-                    block=False,
-                    save=True,
-                    winMS=timeWindow,
-                )
-            else:
                 self.pynapple_bayesian_neurons_summary(
                     fig=bayesian_page,
                     axs=bayesian_axs,
@@ -3492,6 +3665,17 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     data_helper=data_helper,
                     count_thresh=30,
                 )
+            else:
+                self.bayesian_neurons_summary(
+                    fig=bayesian_page,
+                    axs=bayesian_axs,
+                    cax_train=cax_train,
+                    cax_pred=cax_pred,
+                    show=False,
+                    block=False,
+                    save=True,
+                    winMS=timeWindow,
+                )
         except Exception as e:
             print(f"Could not generate bayesian summary page: {e}")
             import traceback
@@ -3499,12 +3683,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             traceback.print_exc()
 
         bayesian_page.subplots_adjust(
-            left=0.05,
-            right=0.98,
-            bottom=0.04,
-            top=0.96,
-            wspace=0.25,
-            hspace=0.45,
+            left=0.07,
+            right=0.97,
+            bottom=0.08,
+            top=0.91,
+            wspace=0.28,
+            hspace=0.52,
         )
 
         if pdf is not None:
@@ -3520,7 +3704,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         self,
         suffix=None,
         phase=None,
-        speed="all",
+        speed="fast",
         mask=None,
         use_mask=False,
         block=False,
@@ -3615,7 +3799,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     cumulative=True,
                 )  # NN hist
                 ax[iw].vlines(
-                    np.mean(lErrorNN[iw]), 0, 1, color=self.cm(iw + 12), label="NN"
+                    np.nanmean(lErrorNN[iw]), 0, 1, color=self.cm(iw + 12), label="NN"
                 )  # NN mean
                 ax[iw].hist(
                     lErrorBayes[iw],
@@ -3626,7 +3810,11 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     cumulative=True,
                 )  # Bayes hist
                 ax[iw].vlines(
-                    np.mean(lErrorBayes[iw]), 0, 1, color=self.cm(iw), label="Bayesian"
+                    np.nanmean(lErrorBayes[iw]),
+                    0,
+                    1,
+                    color=self.cm(iw),
+                    label="Bayesian",
                 )  # Bayes mean
             else:
                 ax[iw].hist(
@@ -3638,7 +3826,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     cumulative=True,
                 )  # NN hist
                 ax[iw].vlines(
-                    np.mean(lErrorNN[iw]), 0, 1, color=self.cm(iw + 12)
+                    np.nanmean(lErrorNN[iw]), 0, 1, color=self.cm(iw + 12)
                 )  # NN mean
                 ax[iw].hist(
                     lErrorBayes[iw],
@@ -3649,7 +3837,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     cumulative=True,
                 )  # Bayes hist
                 ax[iw].vlines(
-                    np.mean(lErrorBayes[iw]), 0, 1, color=self.cm(iw)
+                    np.nanmean(lErrorBayes[iw]), 0, 1, color=self.cm(iw)
                 )  # Bayes mean
             ax[iw].set_ylim(0, 1)
             ax[iw].set_title(str(self.timeWindows[iw]) + " window", fontsize="x-large")
@@ -3707,6 +3895,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         else:
             fig = ax.figure
 
+        valid_mask = np.isfinite(true_pos) & np.isfinite(pred_pos)
+        pred_pos = pred_pos[valid_mask]
+        true_pos = true_pos[valid_mask]
+
         # 2. Compute 2D Histogram
         # x=Pred, y=True based on your original logic
         H, xedges, yedges = np.histogram2d(
@@ -3747,7 +3939,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         fig.colorbar(im, cax=cax)
         # 6. Add diagonal stats
         error = np.abs(true_pos.reshape(-1) - pred_pos.reshape(-1))
-        in_diag = np.mean(error <= 0.1) * 100
+        in_diag = np.nanmean(error <= 0.1) * 100
         out_diag = 100 - in_diag
 
         ax.text(
@@ -3902,9 +4094,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         self,
         suffix=None,
         phase=None,
-        speed="all",
+        speed="fast",
         filtProp=None,
         errorType="sem",
+        metric="entropy",
         mask=None,
         use_mask=False,
         block=False,
@@ -3943,12 +4136,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if filtProp is not None:
             # Calculate filtering values
             sortedLPred = [
-                np.argsort(self.resultsNN_phase[suffix]["predLoss"][iw])
+                np.argsort(self.resultsNN_phase[suffix][metric][iw])
                 for iw in range(len(self.timeWindows))
             ]
             thresh = [
                 np.squeeze(
-                    self.resultsNN_phase[suffix]["predLoss"][iw][
+                    self.resultsNN_phase[suffix][metric][iw][
                         sortedLPred[iw][int(len(sortedLPred[iw]) * filtProp)]
                     ]
                 )
@@ -3956,9 +4149,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             ]
             filters_lpred = [
                 np.ones(self.resultsNN_phase[suffix]["times"][iw].shape).astype(bool)
-                * np.less_equal(
-                    self.resultsNN_phase[suffix]["predLoss"][iw], thresh[iw]
-                )
+                * np.less_equal(self.resultsNN_phase[suffix][metric][iw], thresh[iw])
                 for iw in range(len(self.timeWindows))
             ]
         else:
@@ -3994,7 +4185,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if speed == "all":
             lErrorNN_mean = np.array(
                 [
-                    np.mean(lErrorNN[i][finalMasks[i]])
+                    np.nanmean(lErrorNN[i][finalMasks[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4009,7 +4200,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             lErrorBayes_mean = np.array(
                 [
-                    np.mean(lErrorBayes[i][finalMasks[i]])
+                    np.nanmean(lErrorBayes[i][finalMasks[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4028,7 +4219,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         elif speed == "fast":
             lErrorNN_mean = np.array(
                 [
-                    np.mean(lErrorNN[i][finalMasksFast[i]])
+                    np.nanmean(lErrorNN[i][finalMasksFast[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4046,7 +4237,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             lErrorBayes_mean = np.array(
                 [
-                    np.mean(lErrorBayes[i][finalMasksFast[i]])
+                    np.nanmean(lErrorBayes[i][finalMasksFast[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4065,7 +4256,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         elif speed == "slow":
             lErrorNN_mean = np.array(
                 [
-                    np.mean(lErrorNN[i][finalMasksSlow[i]])
+                    np.nanmean(lErrorNN[i][finalMasksSlow[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4083,7 +4274,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             lErrorBayes_mean = np.array(
                 [
-                    np.mean(lErrorBayes[i][finalMasksSlow[i]])
+                    np.nanmean(lErrorBayes[i][finalMasksSlow[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4179,9 +4370,10 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         self,
         suffix=None,
         phase=None,
-        speed="all",
+        speed="fast",
         filtProp=None,
         errorType="sem",
+        metric="entropy",
         isCM=False,
         mask=None,
         use_mask=False,
@@ -4222,12 +4414,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if filtProp is not None:
             # Calculate filtering values
             sortedLPred = [
-                np.argsort(self.resultsNN_phase[suffix]["predLoss"][iw])
+                np.argsort(self.resultsNN_phase[suffix][metric][iw])
                 for iw in range(len(self.timeWindows))
             ]
             thresh = [
                 np.squeeze(
-                    self.resultsNN_phase[suffix]["predLoss"][iw][
+                    self.resultsNN_phase[suffix][metric][iw][
                         sortedLPred[iw][int(len(sortedLPred[iw]) * filtProp)]
                     ]
                 )
@@ -4235,9 +4427,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             ]
             filters_lpred = [
                 np.ones(self.resultsNN_phase[suffix]["times"][iw].shape).astype(bool)
-                * np.less_equal(
-                    self.resultsNN_phase[suffix]["predLoss"][iw], thresh[iw]
-                )
+                * np.less_equal(self.resultsNN_phase[suffix][metric][iw], thresh[iw])
                 for iw in range(len(self.timeWindows))
             ]
         else:
@@ -4295,7 +4485,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         if speed == "all":
             errorNN_mean = np.array(
                 [
-                    np.mean(errorNN[i][finalMasks[i]])
+                    np.nanmean(errorNN[i][finalMasks[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4310,7 +4500,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             errorBayes_mean = np.array(
                 [
-                    np.mean(errorBayes[i][finalMasks[i]])
+                    np.nanmean(errorBayes[i][finalMasks[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4329,7 +4519,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         elif speed == "fast":
             errorNN_mean = np.array(
                 [
-                    np.mean(errorNN[i][finalMasksFast[i]])
+                    np.nanmean(errorNN[i][finalMasksFast[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4347,7 +4537,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             errorBayes_mean = np.array(
                 [
-                    np.mean(errorBayes[i][finalMasksFast[i]])
+                    np.nanmean(errorBayes[i][finalMasksFast[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4366,7 +4556,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         elif speed == "slow":
             errorNN_mean = np.array(
                 [
-                    np.mean(errorNN[i][finalMasksSlow[i]])
+                    np.nanmean(errorNN[i][finalMasksSlow[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4384,7 +4574,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             errorBayes_mean = np.array(
                 [
-                    np.mean(errorBayes[i][finalMasksSlow[i]])
+                    np.nanmean(errorBayes[i][finalMasksSlow[i]])
                     for i in range(len(self.timeWindows))
                 ]
             )
@@ -4483,13 +4673,15 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         self,
         suffix=None,
         phase=None,
-        speed="all",
+        speed="fast",
         mask=None,
         use_mask=False,
         block=False,
         normalized=True,
     ):
         if phase is not None:
+            if phase.startswith("_"):
+                phase = phase[1:]  # Remove leading underscore if present
             suffix = f"_{phase}"
         if suffix is None:
             suffix = self.suffix
@@ -4612,6 +4804,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         phase=None,
         speed="fast",
         mode="2d",
+        metric="entropy",
         block=False,
         typeDec="ann",
     ):
@@ -4619,6 +4812,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             suffix = f"_{phase}"
         if suffix is None:
             suffix = self.suffix
+
+        if typeDec == "bayes" and metric == "entropy":
+            warnings.warn(
+                "Entropy metric is not available for Bayesian decoding. Switching to 'proba' metric."
+            )
+            metric = "predLoss"
 
         if typeDec == "ann":
             results_phase = self.resultsNN_phase
@@ -4684,13 +4883,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             ax = [ax]  # compatibility move
         for iw in range(len(self.timeWindows)):
             ax[iw].scatter(
-                results_phase[suffix]["predLoss"][iw][masks[iw]],
+                results_phase[suffix][metric][iw][masks[iw]],
                 errors[iw][masks[iw]],
                 c="grey",
                 s=1,
             )
             ax[iw].hist2d(
-                results_phase[suffix]["predLoss"][iw][masks[iw]],
+                results_phase[suffix][metric][iw][masks[iw]],
                 errors[iw][masks[iw]],
                 (30, 30),
                 cmap=white_viridis,
@@ -4732,7 +4931,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         self,
         suffix=None,
         phase=None,
-        speed="all",
+        speed="fast",
         mask=None,
         use_mask=False,
         block=False,
@@ -4830,7 +5029,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
         )
 
-    def fig_ripples_hist_and_out(self, suffixes=None):
+    def fig_ripples_hist_and_out(self, metric="entropy", suffixes=None):
         """Plot histogram of time-to-ripple and out-of-ripple loss."""
         if not getattr(self, "ripples", None):
             self.load_ripples()
@@ -4845,8 +5044,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         ripple_analysis_utils.plot_ripple_losspredict_distribution(
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             ripple_indices_dict=self.ripples["idCloseRipplesInWake"],
             time_windows=self.timeWindows,
@@ -4899,8 +5097,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 for suffix in suffix_list
             },
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             ripple_indices_dict=self.ripples["idCloseRipplesInWake"],
             time_windows=self.timeWindows,
@@ -4926,8 +5123,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 suffix: self.resultsNN_phase[suffix]["times"] for suffix in suffix_list
             },
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             ripple_indices_dict=self.ripples["idCloseRipplesInWake"],
             time_windows=self.timeWindows,
@@ -4935,7 +5131,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             folder_figures=self.folderFigures,
         )
 
-    def fig_ripples_final_figure(self, suffixes=None, window=0.4):
+    def fig_ripples_final_figure(self, suffixes=None, metric="entropy", window=0.4):
         """Plot predicted loss as function of time-to-ripple for sleep decoding."""
         if not getattr(self, "ripples", None):
             self.load_ripples()
@@ -4951,8 +5147,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         ripple_analysis_utils.plot_ripple_time_distance_vs_losspredict(
             time_distance_dict=self.ripples["timeDistToRipples"],
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             time_windows=self.timeWindows,
             epoch_labels=suffix_list,
@@ -4961,7 +5156,198 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             filename_prefix="lossWakeRipples",
         )
 
-    def fig_ripple_density_vs_confidence(self, suffixes=None):
+    def fig_ripples_final_figure_peth(
+        self,
+        suffixes=None,
+        metric="entropy",
+        window=1.0,
+        DataHelper=None,
+        network_path=None,
+    ):
+        """Plot predicted loss as function of time-to-ripple using PETH."""
+        if not getattr(self, "ripples", None):
+            self.load_ripples()
+
+        if isinstance(window, (tuple, list)):
+            win_min, win_max = window
+        else:
+            win_min, win_max = -window, window
+
+        suffix_list = (
+            suffixes
+            if suffixes is not None
+            else getattr(self, "suffixes", [self.suffix])
+        )
+        if isinstance(suffix_list, str):
+            suffix_list = [suffix_list]
+
+        from neuroencoders.resultAnalysis import ripple_analysis_utils
+        from neuroencoders.utils.global_classes import compute_gap_protected_peth
+
+        peth_dict = {suffix: [] for suffix in suffix_list}
+        lfp_dict = {suffix: [] for suffix in suffix_list}
+        rip_times = self.ripples["times"]
+        rip_ts = Ts(rip_times)
+
+        for suffix in suffix_list:
+            phase_clean = suffix.strip("_").lower()
+            valid_epochs = getattr(self, phase_clean, None)
+
+            try:
+                # Fetch stim epochs with a 500ms buffer on both sides
+                stim_epochs = DataHelper.get_stim_epochs(before=0.5, after=0.5)
+                if stim_epochs is not None and len(stim_epochs) > 0:
+                    # Remove the buffered stim times from our valid analysis windows
+                    valid_epochs = valid_epochs.set_diff(
+                        stim_epochs
+                    ).drop_short_intervals(0.001)
+            except Exception as e:
+                warn(f"Could not fetch stim epochs: {e}")
+                # Some mice might not have stim data, which is fine
+                pass
+
+            for i in range(len(self.timeWindows)):
+                if "sleep" not in suffix.lower():
+                    sess_times = self.resultsNN_phase[suffix]["times"][i]
+                    if sess_times is None:
+                        warn(
+                            f"Session times for suffix {suffix} and window {i} are None. Skipping."
+                        )
+                        continue
+                    pred_loss = self.resultsNN_phase[suffix][metric][i]
+
+                    if valid_epochs is None:
+                        warn(
+                            f"Valid epochs for suffix {suffix} are None. Using session times as valid epochs"
+                        )
+                        valid_epochs = IntervalSet(
+                            [Ts(sess_times).start_time()], [Ts(sess_times).end_time()]
+                        )
+
+                    peth = compute_gap_protected_peth(
+                        sess_times=sess_times,
+                        pred_loss=pred_loss,
+                        rip_times=rip_ts.times(),
+                        window_size=(win_min, win_max),
+                        valid_epochs=valid_epochs,
+                    )
+                    peth_dict[suffix].append(peth)
+
+                    try:
+                        lfp = DataHelper.get_lfp_data(
+                            channel_type="ripple",
+                            network_path=network_path,
+                        )
+                    except Exception as e:
+                        warn(f"Could not load LFP: {e}")
+                        lfp = None
+
+                    if lfp is not None:
+                        mouse_lfp_peth = compute_perievent(
+                            data=lfp.as_tsd().restrict(valid_epochs),
+                            events=rip_ts.restrict(valid_epochs),
+                            window=(win_min, win_max),
+                            epochs=valid_epochs,
+                        )
+                        lfp.unload()
+                        if mouse_lfp_peth is not None and mouse_lfp_peth.shape[1] > 0:
+                            lfp_dict[suffix].append(mouse_lfp_peth)
+
+                else:
+                    suffix = suffix.strip("_")
+                    try:
+                        self.sleepFigures.load_data()
+                        sess_times = self.sleepFigures.resultsNN_phase[suffix]["times"][
+                            i
+                        ]
+                        if sess_times is None:
+                            warn(
+                                f"Session times for suffix {suffix} and window {i} are None. Skipping."
+                            )
+                            continue
+                        pred_loss = self.sleepFigures.resultsNN_phase[suffix][metric][i]
+                        if valid_epochs is None:
+                            valid_epochs = IntervalSet(
+                                [Ts(sess_times).start_time()],
+                                [Ts(sess_times).end_time()],
+                            )
+
+                        peth = compute_gap_protected_peth(
+                            sess_times=sess_times,
+                            pred_loss=pred_loss,
+                            rip_times=rip_ts.times(),
+                            window_size=(win_min, win_max),
+                            valid_epochs=valid_epochs,
+                        )
+                        peth_dict[suffix].append(peth)
+
+                        try:
+                            lfp = DataHelper.get_lfp_data(
+                                channel_type="ripple",
+                                network_path=network_path,
+                            )
+                        except Exception as e:
+                            warn(f"Could not load LFP: {e}")
+                            lfp = None
+
+                        if lfp is not None:
+                            mouse_lfp_peth = compute_perievent(
+                                data=lfp.as_tsd(),
+                                events=rip_ts,
+                                window=(win_min, win_max),
+                                epochs=valid_epochs,
+                            )
+                            lfp.unload()
+                            if (
+                                mouse_lfp_peth is not None
+                                and mouse_lfp_peth.shape[1] > 0
+                            ):
+                                lfp_dict[suffix].append(mouse_lfp_peth)
+                    except Exception as e:
+                        warn(f"Could not compute PETH for sleep data: {e}")
+
+        ripple_analysis_utils.plot_peth_losspredict(
+            peth_dict=peth_dict,
+            time_windows=self.timeWindows,
+            epoch_labels=suffix_list,
+            folder_figures=self.folderFigures,
+            window_size=window,
+            filename_prefix=f"lossWakeRipples_PETH_{metric}",
+            metric=metric,
+            lfp_peth_dict=lfp_dict
+            if lfp_dict is not None and any(len(v) > 0 for v in lfp_dict.values())
+            else None,
+        )
+
+    def fig_ripples_boxplot(
+        self, suffixes=None, metric="entropy", ripple_threshold=0.4
+    ):
+        """Plot predicted loss as function of time-to-ripple for sleep decoding."""
+        if not getattr(self, "ripples", None):
+            self.load_ripples()
+
+        suffix_list = (
+            suffixes
+            if suffixes is not None
+            else getattr(self, "suffixes", [self.suffix])
+        )
+        if isinstance(suffix_list, str):
+            suffix_list = [suffix_list]
+
+        ripple_analysis_utils.plot_ripple_vs_baseline_boxplot(
+            time_distance_dict=self.ripples["timeDistToRipples"],
+            predloss_dict={
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
+            },
+            time_windows=self.timeWindows,
+            epoch_labels=suffix_list,
+            folder_figures=self.folderFigures,
+            ripple_threshold=ripple_threshold,
+            filename_prefix="boxplot_lossWakeRipples",
+            metric=metric,
+        )
+
+    def fig_ripple_density_vs_confidence(self, metric="entropy", suffixes=None):
         """Analyze correlation between predicted confidence and ripple density using linear regression."""
         if not getattr(self, "ripples", None):
             self.load_ripples()
@@ -4981,23 +5367,23 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             for i in range(len(self.timeWindows)):
                 idCloseRipplesInWake = self.ripples["idCloseRipplesInWake"][phase][i]
                 isRipple = np.zeros(
-                    len(self.resultsNN_phase[phase]["predLoss"][i]), dtype=bool
+                    len(self.resultsNN_phase[phase][metric][i]), dtype=bool
                 )
                 isRipple[idCloseRipplesInWake] = True
                 ripple_indicators[phase].append(isRipple)
 
         ripple_analysis_utils.plot_ripple_density_vs_confidence(
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             ripple_indicators_dict=ripple_indicators,
             time_windows=self.timeWindows,
             epoch_labels=suffix_list,
             folder_figures=self.folderFigures,
+            metric=metric,
         )
 
-    def fig_ripple_density_log_vs_confidence(self, suffixes=None):
+    def fig_ripple_density_log_vs_confidence(self, metric="entropy", suffixes=None):
         """Analyze correlation between predicted confidence and ripple density using linear regression."""
         if not getattr(self, "ripples", None):
             self.load_ripples()
@@ -5017,15 +5403,14 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             for i in range(len(self.timeWindows)):
                 idCloseRipplesInWake = self.ripples["idCloseRipplesInWake"][phase][i]
                 isRipple = np.zeros(
-                    len(self.resultsNN_phase[phase]["predLoss"][i]), dtype=bool
+                    len(self.resultsNN_phase[phase][metric][i]), dtype=bool
                 )
                 isRipple[idCloseRipplesInWake] = True
                 ripple_indicators[phase].append(isRipple)
 
         ripple_analysis_utils.plot_ripple_density_log_vs_confidence(
             predloss_dict={
-                suffix: self.resultsNN_phase[suffix]["predLoss"]
-                for suffix in suffix_list
+                suffix: self.resultsNN_phase[suffix][metric] for suffix in suffix_list
             },
             ripple_indicators_dict=ripple_indicators,
             time_windows=self.timeWindows,
@@ -5043,6 +5428,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         use_mask=False,
         block=False,
         typeDec="ann",
+        metric="entropy",
         scaled=True,
     ):
         if phase is not None:
@@ -5058,6 +5444,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 scaled = False
         else:
             raise ValueError('typeDec argument could be only "NN" or "Bayes"')
+
+        if typeDec == "bayes" and metric == "entropy":
+            warnings.warn(
+                "Entropy metric is not available for Bayesian decoding. Switching to 'proba' metric."
+            )
+            metric = "predLoss"
         # Masks
         if mask is None:
             if use_mask:
@@ -5101,7 +5493,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             for iw in range(len(self.timeWindows))
         ]
         predLoss = [
-            results_phase[suffix]["predLoss"][iw][masks[iw]]
+            results_phase[suffix][metric][iw][masks[iw]]
             for iw in range(len(self.timeWindows))
         ]
         if scaled:
@@ -5130,7 +5522,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         for iw in range(len(self.timeWindows)):
             errors_filtered.append(
                 [
-                    np.mean(
+                    np.nanmean(
                         errors[iw][
                             filtering_func(
                                 predLoss[iw],
@@ -5187,6 +5579,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         speed="fast",
         typeDec="ann",
         num_steps=200,
+        metric="entropy",
         isCM=False,
         scaled=True,
         mask=None,
@@ -5206,6 +5599,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 scaled = False
         else:
             raise ValueError('typeDec argument could be only "NN" or "Bayes"')
+
+        if typeDec == "bayes" and metric == "entropy":
+            warnings.warn(
+                "Entropy metric is not available for Bayesian decoding. Switching to 'proba' metric."
+            )
+            metric = "predLoss"
 
         REMOVED_PERCENTAGE = 1
         # Data
@@ -5231,7 +5630,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         # Scale predicted loss between 0 and 1
         predLoss = [
-            results_phase[suffix]["predLoss"][iw] for iw in range(len(self.timeWindows))
+            results_phase[suffix][metric][iw] for iw in range(len(self.timeWindows))
         ]
         if scaled:
             predLoss_scaled = [
@@ -5310,7 +5709,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             maskFilterout = percFiltered < REMOVED_PERCENTAGE
             errors_filtered[iw, :] = np.array(
                 [
-                    np.mean(
+                    np.nanmean(
                         euclErrors[iw][masks[iw]][
                             filtering_func(predLoss_scaled[iw][masks[iw]], pfilt)
                         ]
@@ -5366,6 +5765,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         speed="fast",
         confidence=False,
         threshold=0.6,
+        metric="entropy",
+        direction="lower",
     ):
         if results_df is None:
             try:
@@ -5422,7 +5823,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             results_df[f"confidence_{column}"] = results_df.apply(
                 lambda row: np.array(
                     [
-                        row[column][i] if row["predLoss"][i] < threshold else np.nan
+                        row[column][i]
+                        if (
+                            row[metric][i] < threshold
+                            if direction == "lower"
+                            else row[metric][i] > threshold
+                        )
+                        else np.nan
                         for i in range(row["featureTrue"].shape[0])
                     ]
                 ),
@@ -5463,6 +5870,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         speed="fast",
         confidence=False,
         threshold=0.6,
+        metric="entropy",
+        direction="lower",
     ):
         if results_df is None:
             try:
@@ -5514,7 +5923,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             results_df[f"confidence_{column}"] = results_df.apply(
                 lambda row: np.array(
                     [
-                        row[column][i] if row["predLoss"][i] < threshold else np.nan
+                        row[column][i]
+                        if (
+                            row[metric][i] < threshold
+                            if direction == "lower"
+                            else row[metric][i] > threshold
+                        )
+                        else np.nan
                         for i in range(row["featureTrue"].shape[0])
                     ]
                 ),
@@ -5601,7 +6016,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     logits_hw, return_probs=True
                 )[-1].numpy()
                 error = np.linalg.norm(truePos[:, :2] - predPos[:, :2], axis=1)
-                mean_probs = np.mean(probs, axis=0)
+                mean_probs = np.nanmean(probs, axis=0)
                 hist2d, xedges, yedges = np.histogram2d(
                     truePos[:, 0], truePos[:, 1], bins=50, weights=error
                 )
@@ -5682,7 +6097,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                                 & (truePos[:, 1] < yedges[yi + 1])
                             )
                             if np.any(mask_bin):
-                                bias_vec = np.mean(
+                                bias_vec = np.nanmean(
                                     predPos[mask_bin, :2] - truePos[mask_bin, :2],
                                     axis=0,
                                 )
@@ -5771,8 +6186,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 probs = self.ann.GaussianHeatmap.decode_and_uncertainty(
                     logits_hw, return_probs=True
                 )[-1].numpy()
-                mean_probs = np.mean(probs, axis=0)
-                target_mean = np.mean(target_hw, axis=0)
+                mean_probs = np.nanmean(probs, axis=0)
+                target_mean = np.nanmean(target_hw, axis=0)
                 if per_trial:
                     flat_err = (probs - target_hw).flatten()
                     zmap = zscore(flat_err).reshape(probs.shape).mean(axis=0)
@@ -5840,20 +6255,21 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             plt.show(block=False)
 
     def fig_example_linear_filtered(
-        self, suffix=None, phase=None, fprop=0.3, block=False
+        self, suffix=None, phase=None, fprop=0.3, metric="entropy", block=False
     ):
         # TODO: add filtering AND plots for bayesian decoder
         if phase is not None:
             suffix = f"_{phase}"
         if suffix is None:
             suffix = self.suffix
+        metric_bayes = "predLoss" if metric == "entropy" else metric
         # Calculate filtering values
         sortedLPred = [
-            np.argsort(self.resultsNN_phase[suffix]["predLoss"][iw])
+            np.argsort(self.resultsNN_phase[suffix][metric][iw])
             for iw in range(len(self.timeWindows))
         ]
         sortedprobaBayes = [
-            np.argsort(self.resultsBayes_phase[suffix]["predLoss"][iw])
+            np.argsort(self.resultsBayes_phase[suffix][metric_bayes][iw])
             for iw in range(len(self.timeWindows))
         ]
 
@@ -5868,7 +6284,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         thresh = [
             np.squeeze(
-                self.resultsNN_phase[suffix]["predLoss"][iw][
+                self.resultsNN_phase[suffix][metric][iw][
                     sortedLPred[iw][int(len(sortedLPred[iw]) * actual_fprop)]
                 ]
             )
@@ -5876,7 +6292,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         ]
         threshBayes = [
             np.squeeze(
-                self.resultsBayes_phase[suffix]["predLoss"][iw][
+                self.resultsBayes_phase[suffix][metric_bayes][iw][
                     sortedprobaBayes[iw][int(len(sortedprobaBayes[iw]) * actual_fprop)]
                 ]
             )
@@ -5885,13 +6301,13 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         filters_lpred = [
             np.ones(self.resultsNN_phase[suffix]["times"][iw].shape).astype(bool)
-            * filter_func(self.resultsNN_phase[suffix]["predLoss"][iw], thresh[iw])
+            * filter_func(self.resultsNN_phase[suffix][metric][iw], thresh[iw])
             for iw in range(len(self.timeWindows))
         ]
         [
             np.ones(self.resultsBayes_phase[suffix]["times"][iw].shape).astype(bool)
             * np.greater_equal(
-                self.resultsBayes_phase[suffix]["predLoss"][iw], threshBayes[iw]
+                self.resultsBayes_phase[suffix][metric_bayes][iw], threshBayes[iw]
             )
             for iw in range(len(self.timeWindows))
         ]
@@ -6229,7 +6645,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         plt.close()
 
     def compare_nn_bayes_with_random_pred(
-        self, timeWindow, suffix=None, phase=None, block=False
+        self, timeWindow, suffix=None, phase=None, metric="entropy", block=False
     ):
         # TODO: multi time windows ?
         if phase is not None:
@@ -6238,18 +6654,19 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             suffix = self.suffix
 
         idWindow = self.timeWindows.index(timeWindow)
+        metric_bayes = "predLoss" if metric == "entropy" else metric
 
         errors = []
         errorsRandomMean = []
         errorsRandomStd = []
         errorsShuffleMean = []
         errorsShuffleStd = []
-        predLoss = self.resultsNN_phase[suffix]["predLoss"][idWindow]
+        predLoss = self.resultsNN_phase[suffix][metric][idWindow]
         if "entropy" in self.resultsNN_phase[suffix]:
-            predLoss = -self.resultsNN_phase[suffix]["predLoss"][idWindow][
+            predLoss = -self.resultsNN_phase[suffix][metric][idWindow][
                 ::-1
             ]  # rescale between -1 and 0
-        probaBayes = -self.resultsBayes_phase[suffix]["predLoss"][idWindow][
+        probaBayes = -self.resultsBayes_phase[suffix][metric_bayes][idWindow][
             ::-1
         ]  # rescale between -1 and 0
 
@@ -6284,17 +6701,17 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             if NNpred.shape[0] > 0:
                 used_quantile[i] = True
                 randomPred = np.random.uniform(0, 1, [NNpred.shape[0], 100])
-                errors += [np.mean(np.abs(bayesPred - NNpred))]
-                errRand = np.mean(np.abs(NNpred[:, None] - randomPred), axis=0)
-                errorsRandomMean += [np.mean(errRand)]
+                errors += [np.nanmean(np.abs(bayesPred - NNpred))]
+                errRand = np.nanmean(np.abs(NNpred[:, None] - randomPred), axis=0)
+                errorsRandomMean += [np.nanmean(errRand)]
                 errorsRandomStd += [np.std(errRand)]
 
                 shuffles = []
                 for id in range(100):
                     b = np.copy(bayesPred)
                     np.random.shuffle(b)
-                    shuffles += [np.mean(np.abs(NNpred - b))]
-                errorsShuffleMean += [np.mean(shuffles)]
+                    shuffles += [np.nanmean(np.abs(NNpred - b))]
+                errorsShuffleMean += [np.nanmean(shuffles)]
                 errorsShuffleStd += [np.std(shuffles)]
         errorsRandomMean = np.array(errorsRandomMean)
         errorsRandomStd = np.array(errorsRandomStd)
@@ -6354,7 +6771,11 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                 f"fig_lineardiffBayesNN_{timeWindow}_ms{suffix}.svg",
             )
         )
-        return np.mean(errors), np.mean(errorsShuffleMean), np.mean(errorsShuffleStd)
+        return (
+            np.nanmean(errors),
+            np.nanmean(errorsShuffleMean),
+            np.nanmean(errorsShuffleStd),
+        )
 
     # ------------------------------------------------------------------------------------------------------------------------------
     ## Figure 4: we take an example place cell,
@@ -6572,6 +6993,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         suffix=None,
         phase=None,
         ws=None,
+        metric="entropy",
         block=False,
         show=False,
         useTrain=False,
@@ -6656,7 +7078,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             posIndex, self.resultsNN_phase[suffix]["posIndex"][iwindow]
         )
         spikePopAligned = spikePopAligned[allowed_idx]
-        predLoss = self.resultsNN_phase[suffix]["predLoss"][iwindow]
+        predLoss = self.resultsNN_phase[suffix][metric][iwindow]
 
         def normalize(x):
             return (x - np.min(x)) / (np.max(x) - np.min(x))
@@ -6688,7 +7110,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
                 errors = np.ones_like(binEdges[:-1]) * np.nan
                 for i, linbin in enumerate(binEdges[:-1]):
-                    errors[i] = np.mean(
+                    errors[i] = np.nanmean(
                         np.abs(
                             self.resultsNN_phase[suffix]["linearTrue"][iwindow][
                                 np.logical_and(
@@ -7254,7 +7676,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         lErrorNN_mean = np.array(
             [
-                np.mean(
+                np.nanmean(
                     np.abs(
                         self.resultsNN_phase[suffix]["linearTrue"][
                             self.timeWindows.index(ws)
@@ -7269,7 +7691,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
         lErrorBayes_mean = np.array(
             [
-                np.mean(
+                np.nanmean(
                     np.abs(
                         self.resultsNN_phase[suffix]["linearTrue"][
                             self.timeWindows.index(ws)
@@ -7315,7 +7737,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             timeWindows = [timeWindows]
         euclErrorNN_mean = np.array(
             [
-                np.mean(
+                np.nanmean(
                     np.abs(
                         self.resultsNN_phase[suffix]["featureTrue"][
                             self.timeWindows.index(ws)
@@ -7330,7 +7752,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
         euclErrorBayes_mean = np.array(
             [
-                np.mean(
+                np.nanmean(
                     np.linalg.norm(
                         self.resultsNN_phase[suffix]["featureTrue"][
                             self.timeWindows.index(ws)
@@ -7494,10 +7916,11 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
     def correlate_predLoss_and_bayesProba(
         self,
-        speed="all",
+        speed="fast",
         suffix=None,
         phase=None,
         mask=None,
+        metric="entropy",
         use_mask=False,
         block=False,
     ):
@@ -7506,6 +7929,9 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             suffix = f"_{phase}"
         if suffix is None:
             suffix = self.suffix
+        metric_bayes = (
+            metric if metric in self.resultsBayes_phase[suffix].keys() else "predLoss"
+        )
         # Masks
         if mask is None:
             if use_mask:
@@ -7543,12 +7969,12 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         # Data
         predLoss = [
-            -self.resultsNN_phase[suffix]["predLoss"][i][mask[i]]
+            -self.resultsNN_phase[suffix][metric][i][mask[i]]
             for i in range(len(self.timeWindows))
         ]  # we take the negative st high predLoss = higher confidence.
 
         bayesProba = [
-            self.resultsBayes_phase[suffix]["predLoss"][i][mask[i]]
+            self.resultsBayes_phase[suffix][metric_bayes][i][mask[i]]
             for i in range(len(self.timeWindows))
         ]
         # normalize both probas between 0 and 1 to be "confidence values"
@@ -7568,14 +7994,14 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         # Prepare figure
         fig, axes = plt.subplots(
-            np.floor(len(self.timeWindows) / 2).astype(int),
+            np.floor(len(self.timeWindows) / 2).astype(int) + 1,
             2,
             sharex=True,
             sharey=True,
             constrained_layout=True,
         )
         if len(self.timeWindows) == 1:
-            axes = [axes]
+            axes = np.array([axes])
 
         correlations = []
         p_values = []
@@ -7602,7 +8028,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
             # Labels
             ax[iw].set_title(f"{self.timeWindows[iw]} ms")
-            ax[iw].set_xlabel("predLoss")
+            ax[iw].set_xlabel(metric)
             ax[iw].set_ylabel("bayesProba")
             ax[iw].legend()
 
@@ -7612,7 +8038,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
         if fig.get_layout_engine() is None:
             fig.tight_layout()
-        fig.show(block=block)
+        plt.show(block=block)
         fig.savefig(
             os.path.join(
                 self.folderFigures,
@@ -7643,7 +8069,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         errors_dict = {}
         for suffix in suffixes:
             if type_error == "lin":
-                errors_dict[suffix] = np.mean(
+                errors_dict[suffix] = np.nanmean(
                     np.abs(
                         self.resultsNN_phase[suffix]["linearTrue"][
                             self.timeWindows.index(timeWindow)
@@ -7654,7 +8080,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     )
                 )
             elif type_error == "eucl":
-                errors_dict[suffix] = np.mean(
+                errors_dict[suffix] = np.nanmean(
                     np.linalg.norm(
                         self.resultsNN_phase[suffix]["featureTrue"][
                             self.timeWindows.index(timeWindow)
@@ -7741,7 +8167,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                             continue
 
                         if by == "entropy":
-                            val = results["predLoss"][idx]
+                            val = results[metric][idx]
                             if val is not None:
                                 thresholds[(ws, speed)] = np.nanpercentile(
                                     val[s_mask], threshold_pct
@@ -7783,9 +8209,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     # Threshold Mask
                     if threshold_pct is not None and (ws, speed) in thresholds:
                         if by == "entropy":
-                            t_mask = (
-                                results_nn["predLoss"][idx] <= thresholds[(ws, speed)]
-                            )
+                            t_mask = results_nn[metric][idx] <= thresholds[(ws, speed)]
                             final_mask = s_mask & t_mask
                         elif by == "maxp":
                             if (
@@ -8100,7 +8524,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
 
         # --- 3. Visualization Setup ---
-        if axs is None:
+        own_fig = axs is None
+        if own_fig:
             fig, axs = plt.subplots(2, 3, figsize=(18, 10))
             axs = axs.flatten()
         else:
@@ -8333,19 +8758,28 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             cax_pred.axis("off")
 
         # --- Finalize and Save ---
-        if save or show:
+        if own_fig and (save or show):
             if fig.get_layout_engine() is None:
                 fig.tight_layout()
 
         if save:
             filename = f"bayesian_neurons_summary{self.suffix}{'_predicted' if is_predicted else ''}"
-            fig.savefig(os.path.join(self.folderFigures, f"{filename}.png"), dpi=300)
-            fig.savefig(os.path.join(self.folderFigures, f"{filename}.svg"))
+            fig.savefig(
+                os.path.join(self.folderFigures, f"{filename}.png"),
+                dpi=300,
+                bbox_inches="tight",
+                pad_inches=0.15,
+            )
+            fig.savefig(
+                os.path.join(self.folderFigures, f"{filename}.svg"),
+                bbox_inches="tight",
+                pad_inches=0.15,
+            )
 
         if show:
             plt.show(block=block)
-        elif save:
-            # If we saved but didn't show, close the figure to free memory
+        elif save and own_fig:
+            # Only close if we created the figure; _plot_summary_bayesian closes its own page after pdf.savefig
             plt.close(fig)
 
         return fig
@@ -8389,16 +8823,18 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         bin_size = kwargs.pop("bin_size", 0.036)
         mode = kwargs.pop("mode", "closest")
 
-        final1d, id_neurons1d, spike_data, phase = _compute_tuning_curves_for_result(
-            self,
-            suffix=suffix,
-            feature_name=feature_name_1d,
-            idWindow=idWindow,
-            use_speed_filter=use_speed_filter,
-            count_thresh=count_thresh,
-            bin_size=bin_size,
-            mode=mode,
-            **kwargs,
+        final1d, id_neurons1d, spike_data, phase, extracted_fields = (
+            _compute_tuning_curves_for_result(
+                self,
+                suffix=suffix,
+                feature_name=feature_name_1d,
+                idWindow=idWindow,
+                use_speed_filter=use_speed_filter,
+                count_thresh=count_thresh,
+                bin_size=bin_size,
+                mode=mode,
+                **kwargs,
+            )
         )
         ordered1d, sort_map = self.compute_linear_tuning_curves_order(
             lin_place_fields=final1d.values,
@@ -8407,7 +8843,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             list_neurons=kwargs.pop("list_neurons", None),
         )
 
-        final2d, _, spike_data, _ = _compute_tuning_curves_for_result(
+        final2d, _, spike_data, _, extracted_fields = _compute_tuning_curves_for_result(
             self,
             suffix=suffix,
             feature_name=feature_name_2d,
@@ -8420,14 +8856,19 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             **kwargs,
         )
         ordered2d = final2d.values[id_neurons1d][sort_map]
-        ordered2d[
-            :,
-            ~self.get_allowed_mask_for_bin_size(
-                ordered2d.shape[1], ordered2d.shape[2]
-            ).T,
-        ] = np.nan
-
-        self.spikeData = spike_data
+        allowed_mask = self.get_allowed_mask_for_bin_size(
+            ordered2d.shape[1], ordered2d.shape[2]
+        ).T
+        smoothed = np.empty_like(ordered2d)
+        for i in range(ordered2d.shape[0]):
+            smoothed[i] = topological_smooth(ordered2d[i], allowed_mask, iterations=2)
+        ordered2d = smoothed
+        # ordered2d[
+        #     :,
+        #     ~self.get_allowed_mask_for_bin_size(
+        #         ordered2d.shape[1], ordered2d.shape[2]
+        #     ).T,
+        # ] = np.nan
 
         mutual_info = compute_mutual_information(final2d)
         ordered_mi = mutual_info.to_numpy()[:, 1][id_neurons1d][sort_map]
@@ -8447,7 +8888,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
 
         # --- 3. Visualization Setup ---
-        if axs is None:
+        own_fig = axs is None
+        if own_fig:
             fig, axs = plt.subplots(2, 3, figsize=(18, 10))
             axs = axs.flatten()
         else:
@@ -8464,25 +8906,26 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         # --- Panel 0: First Ordered Place Field ---
         idx_to_plot = 0 if not plot_high_quality else np.where(high_quality_mask)[0][0]
         axs[0].imshow(
-            ordered2d[idx_to_plot].T, aspect="auto", origin="lower", extent=[0, 1, 0, 1]
+            ordered2d[idx_to_plot].T,
+            aspect="auto",
+            origin="lower",
+            extent=[0, 1, 0, 1],
+            cmap="cmc.batlow",
         )
         axs[0].set_title("First Ordered Place Field")
 
         if kwargs.get("data_helper", None) is not None:
-            data_helper = kwargs["data_helper"]
-            spike_data = data_helper.get_spike_data()
-
             positions = TsdFrame(
-                t=self.resultsNN_phase_pkl[suffix]["times"][idWindow].flatten(),
-                d=self.resultsNN_phase_pkl[suffix]["featureTrue"][idWindow][:, :2],
+                t=self.resultsNN_phase[suffix]["times"][idWindow].flatten(),
+                d=self.resultsNN_phase[suffix]["featureTrue"][idWindow][:, :2],
             )
-            times = Ts(self.resultsNN_phase_pkl[suffix]["times"][idWindow].flatten())
+            times = Ts(self.resultsNN_phase[suffix]["times"][idWindow].flatten())
 
             not_nan_epoch = (
                 Tsd(
-                    t=self.resultsNN_phase_pkl[suffix]["times"][idWindow].flatten(),
+                    t=self.resultsNN_phase[suffix]["times"][idWindow].flatten(),
                     d=np.isnan(
-                        self.resultsNN_phase_pkl[suffix]["featureTrue"][idWindow][:, :2]
+                        self.resultsNN_phase[suffix]["featureTrue"][idWindow][:, :2]
                     ).any(1),
                 )
                 .threshold(0.5, "below")
@@ -8501,10 +8944,9 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
                     ).time_support.merge_close_intervals(0.2)
                 )
 
-            positions = positions.restrict(ep)
-            spike_pos = spike_data[id_neurons1d[sort_map][idx_to_plot]].value_from(
-                positions
-            )
+            pos_idx = id_neurons1d[sort_map][idx_to_plot]
+            real_neuron_id = list(spike_data.keys())[pos_idx]
+            spike_pos = spike_data[real_neuron_id].value_from(positions)
 
             axs[0].scatter(
                 spike_pos[:, 0],
@@ -8536,8 +8978,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         # --- Panel 2: Position Coverage ---
         ax = axs[3]
-        feature = self.resultsNN_phase_pkl[suffix].get(feature_name_1d)[idWindow]
-        speedMask = self.resultsNN_phase_pkl[suffix]["speedMask"][idWindow].flatten()
+        feature = self.resultsNN_phase[suffix].get(feature_name_1d)[idWindow]
+        speedMask = self.resultsNN_phase[suffix]["speedMask"][idWindow].flatten()
         if use_speed_filter:
             feature = feature[speedMask]
 
@@ -8553,7 +8995,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
 
         # --- Panel 3: Predicted Linear Tuning Curves (mov epochs) or Quality Metrics (Mutual Info) ---
         ax = axs[4]
-        true_final1d, _, _, _ = _compute_tuning_curves_for_result(
+        true_final1d, _, _, _, extracted_fields = _compute_tuning_curves_for_result(
             self,
             suffix=suffix,
             feature_name="linearTrue",
@@ -8563,7 +9005,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             mode=mode,
             **kwargs,
         )
-        pred_final1d, _, _, _ = _compute_tuning_curves_for_result(
+        pred_final1d, _, _, _, extracted_fields = _compute_tuning_curves_for_result(
             self,
             suffix=suffix,
             feature_name="linearPred",
@@ -8574,8 +9016,8 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         )
 
         corr_values = []
-        true_fields = true_final1d[id_neurons1d][sort_map].values
-        pred_fields = pred_final1d[id_neurons1d][sort_map].values
+        true_fields = true_final1d.values[id_neurons1d][sort_map]
+        pred_fields = pred_final1d.values[id_neurons1d][sort_map]
         n_cells = min(len(true_fields), len(pred_fields))
         for i in range(n_cells):
             true_pf = np.asarray(true_fields[i]).reshape(-1)
@@ -8608,31 +9050,35 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
         pred_lt_axes.append(ax)
 
         # --- Panel 4: Predicted Linear Tuning Curves (all speeds) ---
-        true_final1d_all_speed, _, _, _ = _compute_tuning_curves_for_result(
-            self,
-            suffix=suffix,
-            feature_name="linearTrue",
-            idWindow=idWindow,
-            use_speed_filter=False,
-            bin_size=bin_size,
-            mode=mode,
-        )
-        ax = axs[5]
-        if "linearPred" in self.resultsNN_phase[suffix]:
-            pred_final1d_all_speed, _, _, _ = _compute_tuning_curves_for_result(
+        true_final1d_all_speed, _, _, _, extracted_fields = (
+            _compute_tuning_curves_for_result(
                 self,
                 suffix=suffix,
-                feature_name="linearPred",
+                feature_name="linearTrue",
                 idWindow=idWindow,
                 use_speed_filter=False,
                 bin_size=bin_size,
                 mode=mode,
-                **kwargs,
+            )
+        )
+        ax = axs[5]
+        if "linearPred" in self.resultsNN_phase[suffix]:
+            pred_final1d_all_speed, _, _, _, extracted_fields = (
+                _compute_tuning_curves_for_result(
+                    self,
+                    suffix=suffix,
+                    feature_name="linearPred",
+                    idWindow=idWindow,
+                    use_speed_filter=False,
+                    bin_size=bin_size,
+                    mode=mode,
+                    **kwargs,
+                )
             )
 
             corr_values = []
-            true_fields = true_final1d_all_speed[id_neurons1d][sort_map].values
-            pred_fields = pred_final1d_all_speed[id_neurons1d][sort_map].values
+            true_fields = true_final1d_all_speed.values[id_neurons1d][sort_map]
+            pred_fields = pred_final1d_all_speed.values[id_neurons1d][sort_map]
             n_cells = min(len(true_fields), len(pred_fields))
             for i in range(n_cells):
                 true_pf = np.asarray(true_fields[i]).reshape(-1)
@@ -8668,9 +9114,9 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             )
             title = f"Best Linear Tuning Curves (Top {100 - thresh}%)"
             self.plot_linear_tuning_curves(
-                true_final1d_all_speed[id_neurons1d][sort_map][
+                true_final1d_all_speed.values[id_neurons1d][sort_map][
                     high_quality_mask
-                ].values,
+                ],
                 ax=ax,
                 title=title,
                 add_colorbar=False,
@@ -8681,7 +9127,7 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             ax.axis("off")
 
         train_lt_im, train_cb_label = self.plot_linear_tuning_curves(
-            true_final1d_all_speed[id_neurons1d][sort_map].values,
+            true_final1d_all_speed.values[id_neurons1d][sort_map],
             ax=axs[2],
             title="LT Curves (All Speeds)",
             add_colorbar=False,
@@ -8737,19 +9183,28 @@ class PaperFigures(TuningCurvesPlotter, SpatialConstraintsMixin):
             cax_pred.axis("off")
 
         # --- Finalize and Save ---
-        if save or show:
+        if own_fig and (save or show):
             if fig.get_layout_engine() is None:
                 fig.tight_layout()
 
         if save:
             filename = f"pynapple_bayesian_neurons_summary{self.suffix}{'_predicted' if is_predicted else ''}"
-            fig.savefig(os.path.join(self.folderFigures, f"{filename}.png"), dpi=300)
-            fig.savefig(os.path.join(self.folderFigures, f"{filename}.svg"))
+            fig.savefig(
+                os.path.join(self.folderFigures, f"{filename}.png"),
+                dpi=300,
+                bbox_inches="tight",
+                pad_inches=0.15,
+            )
+            fig.savefig(
+                os.path.join(self.folderFigures, f"{filename}.svg"),
+                bbox_inches="tight",
+                pad_inches=0.15,
+            )
 
         if show:
             plt.show(block=block)
-        elif save:
-            # If we saved but didn't show, close the figure to free memory
+        elif save and own_fig:
+            # Only close if we created the figure; _plot_summary_bayesian closes its own page after pdf.savefig
             plt.close(fig)
 
         return fig
