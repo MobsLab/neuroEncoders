@@ -3,9 +3,10 @@ All functions to deal with Epochs and time data. Mainly inspired from Tsd, and s
 """
 
 import warnings
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pynapple as nap
 
 ########### Management of epochs ############
 
@@ -378,3 +379,186 @@ def find_closest_index(arr, value, tolerance=None):
         else:
             raise ValueError("Tolerance must be a number or boolean.")
     return idx
+
+
+def intervalset_to_array(iset: nap.IntervalSet) -> np.ndarray:
+    """Convert Pynapple IntervalSet to legacy (N, 2) numpy array."""
+    if len(iset) == 0:
+        return np.empty((0, 2), dtype=float)
+    return np.column_stack([iset.start, iset.end])
+
+
+def array_to_intervalset(arr: np.ndarray) -> nap.IntervalSet:
+    """Convert legacy (N, 2) numpy array to Pynapple IntervalSet."""
+    arr = np.asarray(arr, dtype=float)
+    if arr.size == 0:
+        return nap.IntervalSet(start=[], end=[])
+    return nap.IntervalSet(start=arr[:, 0], end=arr[:, 1])
+
+
+def select_epochs_interactive(
+    behavior: nap.TsdFrame,
+    session_intervals: Optional[Dict[str, nap.IntervalSet]] = None,
+    title: str = "Drag to select TRAIN intervals, close figure when done",
+) -> nap.IntervalSet:
+    """
+    Interactive 'by hand' epoch selector using matplotlib SpanSelector.
+    Lets you visually inspect behavioral traces + session boundaries and
+    drag-select intervals just like the legacy figure workflow.
+    """
+    import matplotlib.pyplot as plt
+    from matplotlib.widgets import SpanSelector
+
+    selected: list[Tuple[float, float]] = []
+    fig, ax = plt.subplots(figsize=(12, 4))
+
+    t = behavior.t
+    vals = behavior.values
+    for dim in range(min(vals.shape[1], 2)):
+        ax.plot(t, vals[:, dim], lw=0.8, label=behavior.columns[dim])
+
+    if session_intervals:
+        for name, iset in session_intervals.items():
+            s, e = float(iset.start[0]), float(iset.end[-1])
+            ax.axvline(s, color="k", ls="--", alpha=0.5)
+            ax.text(s, ax.get_ylim()[1], f" {name}", va="top", fontsize=8)
+
+    ax.set_title(title)
+    ax.set_xlabel("Time (s)")
+    ax.legend(loc="upper right")
+
+    def onselect(xmin, xmax):
+        if xmax > xmin:
+            selected.append((float(xmin), float(xmax)))
+            ax.axvspan(xmin, xmax, color="tab:green", alpha=0.25)
+            fig.canvas.draw_idle()
+
+    _span = SpanSelector(
+        ax,
+        onselect,
+        "horizontal",
+        useblit=True,
+        props=dict(alpha=0.3, facecolor="tab:green"),
+        interactive=True,
+    )
+    plt.show()
+
+    if not selected:
+        return nap.IntervalSet(start=[], end=[])
+    starts, ends = zip(*sorted(selected))
+    return nap.IntervalSet(start=list(starts), end=list(ends)).merge_close_intervals(
+        0.0
+    )
+
+
+def resolve_epochs(
+    adapter,
+    mode: str = "auto",
+    train_sessions: Optional[Sequence[str]] = None,
+    test_sessions: Optional[Sequence[str]] = None,
+    train_ratio: float = 0.8,
+    speed_thresh: Optional[float] = None,
+    interactive: bool = False,
+    custom_selector: Optional[Callable] = None,
+) -> Dict[str, nap.IntervalSet]:
+    """
+    Resolve train/test IntervalSets from any DatasetAdapter.
+
+    Modes:
+      - interactive=True / mode="manual": select epochs by hand on the figure.
+      - mode="cross_session": train on `train_sessions`, test on `test_sessions`
+        (ideal for hc-2 multi-.dat animals, e.g., train Day 1, decode Day 2).
+      - mode="auto": valid tracking intervals split contiguously by `train_ratio`.
+    """
+    behavior = adapter.load_behavior()
+    session_intervals = adapter.get_session_intervals()
+
+    # 1. Valid behavioral mask (non-NaN + optional speed threshold)
+    valid_iset = _compute_valid_behavior_intervals(behavior, speed_thresh=speed_thresh)
+
+    # 2. Manual / interactive selection ("by hand" with figures)
+    if interactive or mode == "manual":
+        selector = custom_selector or select_epochs_interactive
+        train_iset = selector(behavior, session_intervals=session_intervals)
+        full_span = (
+            valid_iset
+            if len(valid_iset) > 0
+            else nap.IntervalSet(
+                start=[float(behavior.t[0])], end=[float(behavior.t[-1])]
+            )
+        )
+        test_iset = full_span.set_diff(train_iset)
+        return {"train": train_iset, "test": test_iset, "valid": valid_iset}
+
+    # 3. Cross-session split (e.g., train on session 1 / Day 1, decode on session 2 / Day 2)
+    if mode == "cross_session" or (
+        train_sessions is not None or test_sessions is not None
+    ):
+        all_names = list(session_intervals.keys())
+        tr_names = list(train_sessions) if train_sessions else all_names[:-1]
+        te_names = (
+            list(test_sessions)
+            if test_sessions
+            else [n for n in all_names if n not in tr_names]
+        )
+
+        train_iset = _union_intervals(
+            [session_intervals[n] for n in tr_names if n in session_intervals]
+        )
+        test_iset = _union_intervals(
+            [session_intervals[n] for n in te_names if n in session_intervals]
+        )
+
+        if len(valid_iset) > 0:
+            train_iset = train_iset.intersect(valid_iset)
+            test_iset = test_iset.intersect(valid_iset)
+        return {"train": train_iset, "test": test_iset, "valid": valid_iset}
+
+    # 4. Automatic contiguous split within available valid intervals
+    if len(valid_iset) == 0:
+        # Fallback to full recording span
+        full = _union_intervals(list(session_intervals.values()))
+        valid_iset = full
+
+    t_min = float(valid_iset.start[0])
+    t_max = float(valid_iset.end[-1])
+    t_split = t_min + train_ratio * (t_max - t_min)
+
+    train_iset = valid_iset.intersect(nap.IntervalSet(start=[t_min], end=[t_split]))
+    test_iset = valid_iset.intersect(nap.IntervalSet(start=[t_split], end=[t_max]))
+    return {"train": train_iset, "test": test_iset, "valid": valid_iset}
+
+
+def _compute_valid_behavior_intervals(
+    behavior: nap.TsdFrame,
+    speed_thresh: Optional[float] = None,
+) -> nap.IntervalSet:
+    if len(behavior) == 0:
+        return nap.IntervalSet(start=[], end=[])
+
+    vals = behavior.values
+    good = ~np.any(np.isnan(vals), axis=1)
+
+    if speed_thresh is not None and vals.shape[1] >= 2 and len(behavior) > 1:
+        dt = np.diff(behavior.t, prepend=behavior.t[0])
+        dt[dt <= 0] = np.nan
+        dx = np.diff(vals[:, 0], prepend=vals[0, 0])
+        dy = np.diff(vals[:, 1], prepend=vals[0, 1])
+        speed = np.hypot(dx, dy) / dt
+        good &= np.nan_to_num(speed, nan=0.0) >= speed_thresh
+
+    mask_tsd = nap.Tsd(t=behavior.t, d=good.astype(float))
+    return mask_tsd.threshold(0.5).time_support
+
+
+def _union_intervals(isets: Sequence[nap.IntervalSet]) -> nap.IntervalSet:
+    if not isets:
+        return nap.IntervalSet(start=[], end=[])
+    starts = np.concatenate([i.start for i in isets if len(i) > 0])
+    ends = np.concatenate([i.end for i in isets if len(i) > 0])
+    if len(starts) == 0:
+        return nap.IntervalSet(start=[], end=[])
+    order = np.argsort(starts)
+    return nap.IntervalSet(start=starts[order], end=ends[order]).merge_close_intervals(
+        0.0
+    )

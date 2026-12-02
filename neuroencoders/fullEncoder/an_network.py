@@ -30,7 +30,6 @@ from keras import ops as kops
 from tqdm import tqdm
 from wandb.integration.keras import WandbMetricsLogger
 
-# Get utility functions
 from neuroencoders.fullEncoder import nnUtils
 from neuroencoders.fullEncoder.nnUtils import (
     AnatomicalEmbedding,
@@ -71,6 +70,9 @@ from neuroencoders.fullEncoder.nnUtils import (
     WandBErrorMapCallback,
 )
 from neuroencoders.importData.epochs_management import get_epochs_mask, inEpochsMask
+
+# Get utility functions
+from neuroencoders.importData.rawdata_parser import get_stride_from_args
 from neuroencoders.utils.global_classes import (
     DEFAULT_GRIDSIZE,
     DataHelper,
@@ -1384,7 +1386,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             os.path.join(self.folderModels, str(winMS_max), "savedModels"),
             exist_ok=True,
         )
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             os.makedirs(
                 os.path.join(self.folderModels, str(winMS_max), "predLoss"),
                 exist_ok=True,
@@ -1419,7 +1421,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         epochMask["test"] = inEpochsMask(
             behaviorData["positionTime"][:, 0], behaviorData["Times"]["testEpochs"]
         )
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             epochMask["predLoss"] = inEpochsMask(
                 behaviorData["positionTime"][:, 0],
                 behaviorData["Times"]["lossPredSetEpochs"],
@@ -1547,13 +1549,10 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 ## Get datasets
                 for ws in window_sizes:
                     # TODO: create helper function to generate the filename based on window size and stride factor, to avoid code duplication ?
-                    tmp_stride_factor = strideFactor
-                    windowStride = round(ws / 1000 / tmp_stride_factor, 4)
-                    if windowStride < 0.036:
-                        windowStride = 0.036
-                        if ws / 1000 == 0.036:
-                            # this way we dont have to recreate them.
-                            tmp_stride_factor = 1
+
+                    windowStride, tmp_stride_factor = get_stride_from_args(
+                        ws, strideFactor
+                    )
 
                     print(
                         f"Processing window size {ws} ms with stride factor {tmp_stride_factor}..."
@@ -1713,22 +1712,24 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             viz_batch = datasets["test"].take(5)
             viz_inputs = []
             viz_linpos = []
-            l_function = self.Linearizer.pykeops_linearization
+            has_linearizer = (
+                getattr(self, "Linearizer", None) is not None
+                and getattr(self.Linearizer, "pykeops_linearization", None) is not None
+            )
+            l_function = (
+                self.Linearizer.pykeops_linearization if has_linearizer else None
+            )
+
             for x, y in viz_batch.as_numpy_iterator():
                 viz_inputs.append(x)
+                pos_vals = np.asarray(y["latent_contrastive"])
                 if "lin" in self.params.target.lower():
-                    viz_linpos.append(y["latent_contrastive"][:, 0])
+                    viz_linpos.append(pos_vals[:, 0])
+                elif has_linearizer:
+                    viz_linpos.append(l_function(pos_vals[:, :2])[1])
                 else:
-                    viz_linpos.append(l_function(y["latent_contrastive"][:, :2])[1])
-
-            if not isinstance(viz_inputs, list):
-                # means we've one only one batch pass
-                warnings.warn(
-                    "Only one batch taken for visualization, consider increasing the number of batches for better insights."
-                )
-                viz_inputs = [viz_inputs]
-                viz_linpos = [viz_linpos]
-                print(f"viz inputs now looks like this: {viz_inputs}")
+                    # Fallback for open-field / non-linearized targets: use X (or Euclidean norm)
+                    viz_linpos.append(pos_vals[:, 0])
 
             try:
                 viz_inputs = {
@@ -2961,10 +2962,31 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         def create_indices(vals):
             return self.create_indices(vals, shuffle=random_spiking)
 
-        if not os.path.exists(os.path.join(self.projectPath.dataPath, filename)):
-            raise FileNotFoundError(
-                f"TFRecord file {filename} not found in {self.projectPath.dataPath}"
+        def _resolve_tfrec_path(
+            base_filename: str, subset_key: Optional[str] = None
+        ) -> str:
+            data_dir = self.projectPath.dataPath
+            if subset_key:
+                root, ext = os.path.splitext(base_filename)
+                subset_candidate = os.path.join(data_dir, f"{root}_{subset_key}{ext}")
+                if os.path.exists(subset_candidate):
+                    return subset_candidate
+            return os.path.join(data_dir, base_filename)
+
+        default_tfrec_path = _resolve_tfrec_path(filename)
+        if not os.path.exists(default_tfrec_path):
+            # Check if at least one subset file exists (e.g. when only train or test was built)
+            root, ext = os.path.splitext(filename)
+            has_any_subset = any(
+                os.path.exists(
+                    os.path.join(self.projectPath.dataPath, f"{root}_{k}{ext}")
+                )
+                for k in ("train", "test")
             )
+            if not has_any_subset:
+                raise FileNotFoundError(
+                    f"TFRecord file {filename} not found in {self.projectPath.dataPath}"
+                )
 
         pos_array = tf.cast(behaviorData["Positions"].copy(), dtype=tf.float32)
         out_dim = pos_array.shape[1]
@@ -3128,8 +3150,28 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             else:
                 filter_op = get_time_filter(timeSleepStart, timeSleepStop)
 
+            subset_path = _resolve_tfrec_path(filename, subset_key=key)
+            if os.path.exists(subset_path) and os.path.abspath(
+                subset_path
+            ) != os.path.abspath(default_tfrec_path):
+                sub_ds = tf.data.TFRecordDataset(
+                    subset_path,
+                    buffer_size=512 * 1024 * 1024,
+                    num_parallel_reads=4,
+                )
+                if shuffle and not inference_mode:
+                    sub_ds = sub_ds.shuffle(100000)
+                sub_ds = sub_ds.map(fused_parse_and_lookup, num_parallel_calls=4)
+            else:
+                sub_ds = ndataset
+
             # Apply filters
-            dataset = ndataset.filter(filter_op)
+            if not is_sleep:
+                filter_op = get_mask_filter(totMask[key])
+            else:
+                filter_op = get_time_filter(timeSleepStart, timeSleepStop)
+
+            dataset = sub_ds.filter(filter_op)
 
             if not is_sleep and not inference_mode:
                 dataset = dataset.filter(filter_nan_pos)
@@ -3154,7 +3196,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
                 and kwargs.get("oversampling_resampling", True)
                 and not inference_mode
             ):
-                two_d_pos = behaviorData["old_positions"]
+                two_d_pos = behaviorData.get("old_positions", behaviorData["Positions"])
 
                 if "lin" in self.target.lower():
                     dataset = dataset.map(nnUtils.import_true_pos(two_d_pos))
@@ -3920,7 +3962,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         os.makedirs(os.path.join(self.folderResult, str(winMS)), exist_ok=True)
 
         # Load weights
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(self.folderModels, str(winMS), "savedModels", "predLoss")
             )
@@ -4478,17 +4520,9 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         os.makedirs(out_base_dir, exist_ok=True)
 
         assert isinstance(strideFactor, int), "Stride factor must be an integer"
-        windowStride = round(windowSizeMS / 1000 / strideFactor, 4)
-        if windowStride < 0.036:
-            warnings.warn(
-                f"The selected striding factor of {strideFactor} is too high for the selected decoding window size of {windowSizeMS}ms (would make a windowStride of {windowStride}). Setting striding to 36ms."
-            )
-            windowStride = 0.036
-            if windowSizeMS / 1000 == 0.036:
-                strideFactor = 1
-
+        windowStride, strideFactor = get_stride_from_args(windowSizeMS, strideFactor)
         # Load weights once
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(
                     self.folderModels, str(windowSizeDecoder), "savedModels", "predLoss"
@@ -4791,7 +4825,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
 
     def get_theweights(self, behaviorData, windowSizeMS, isPredLoss=0):
         print("Loading the weights of the trained network")
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(
                     self.folderModels, str(windowSizeMS), "predLoss" + "/cp.ckpt"
@@ -5019,9 +5053,13 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             dataset_after_viz = dataset_after_oversampling.shuffle(
                 2000, reshuffle_each_iteration=True
             )
-            visualizer = OversamplingVisualizer(
-                self.GaussianHeatmap, l_function=self.Linearizer.pykeops_linearization
+            l_func = (
+                self.Linearizer.pykeops_linearization
+                if getattr(self, "Linearizer", None) is not None
+                and getattr(self.Linearizer, "pykeops_linearization", None) is not None
+                else None
             )
+            visualizer = OversamplingVisualizer(self.GaussianHeatmap, l_function=l_func)
             visualizer.visualize_oversampling_effect(
                 dataset_before_viz,
                 dataset_after_viz,
@@ -5070,7 +5108,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
         len(groups_list)
 
         print("Loading trained weights...")
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(
                     self.folderModels, str(windowSizeMS), "savedModels", "predLoss"
@@ -5358,7 +5396,7 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
             layer_name = [f"{layer_name}{g}" for g in groups_list]
 
         print("Loading trained weights...")
-        if len(behaviorData["Times"]["lossPredSetEpochs"]) > 0 and isPredLoss:
+        if len(behaviorData["Times"].get("lossPredSetEpochs", [])) > 0 and isPredLoss:
             self.model.load_weights(
                 os.path.join(
                     self.folderModels, str(windowSizeMS), "savedModels", "predLoss"
@@ -5649,59 +5687,37 @@ class LSTMandSpikeNetwork(SpatialConstraintsMixin):
     # used in the data pipepline
     def create_indices(self, vals, shuffle=False):
         """
-        Create relative indices for gathering spikes from each group.
-        The i-th spike of the group should be positioned at spikePosition[i] in the final tensor.
+        Create 1-based relative indices for gathering spikes from each group.
+        Non-matching spikes and padded slots (group < 0) are assigned 0.
 
         Args:
-            vals (dict): A dictionary containing the input tensors, including "groups" and "group{n}" for each group.
-            addLinearizationTensor (bool): Whether to add linearization tensors to the output.
-            shuffle (bool): Whether to shuffle the indices within each group for null hypothesis/control.
+            vals (dict): Dictionary containing the input tensor "groups".
+            shuffle (bool): Whether to randomly permute valid group assignments
+                            across all slots for a null hypothesis/control.
         Returns:
-            dict: Updated dictionary with indices for each group. The indices are stored under the keys "indices{n}" for each group.
+            dict: Updated dictionary with index tensors stored under "indices{n}".
         """
+        groups = vals["groups"]
+
         if shuffle:
             print(
-                "Shuffling spike indices within each group for null hypothesis/control."
+                "Shuffling valid group assignments across spikes for null hypothesis control."
             )
+            valid_mask = groups >= 0
+            valid_groups = tf.boolean_mask(groups, valid_mask)
+            shuffled_groups = tf.random.shuffle(valid_groups)
+            positions = tf.where(valid_mask)
+            groups = tf.tensor_scatter_nd_update(groups, positions, shuffled_groups)
+            vals["groups"] = groups
 
-        groups = vals["groups"]
         for group_id in range(self.params.nGroups):
-            # Find positions of spikes belonging to this group
             is_in_group = tf.equal(groups, group_id)
+            # Generate sequential 1-based IDs (1, 2, 3...) for spikes in this group
+            relative_indices = tf.cumsum(tf.cast(is_in_group, tf.int32), axis=-1)
+            # Zero out positions that do not belong to this group
+            vals[f"indices{group_id}"] = tf.where(is_in_group, relative_indices, 0)
 
-            # 2. Use cumsum to generate sequential IDs (1, 2, 3...) for these spikes
-            # This replaces the SparseTensor logic entirely.
-            # Example: [0, 1, 0, 1] -> [0, 1, 1, 2]
-            relative_indices = tf.cast(
-                tf.cumsum(tf.cast(is_in_group, tf.int32)), tf.int32
-            )
-
-            # 3. Apply the mask so only spikes in this group have a non-zero index
-            # Example: [0, 1, 1, 2] -> [0, 1, 0, 2]
-            indices_tensor = tf.where(is_in_group, relative_indices, 0)
-
-            # 4. Handle Shuffling (Null Hypothesis Control)
-            if shuffle:
-                print(
-                    f"Shuffling indices for group {group_id} to test null hypothesis..."
-                )
-                # Permute valid (non-padded, groups >= 0) spike slots across ALL groups
-                valid_mask = groups >= 0
-                valid_groups = tf.boolean_mask(groups, valid_mask)
-                shuffled_groups = tf.random.shuffle(valid_groups)
-                positions = tf.where(valid_mask)
-                groups = tf.tensor_scatter_nd_update(groups, positions, shuffled_groups)
-                vals["groups"] = groups
-
-            for group_id in range(self.params.nGroups):
-                is_in_group = tf.equal(groups, group_id)
-                relative_indices = tf.cast(
-                    tf.cumsum(tf.cast(is_in_group, tf.int32)), tf.int32
-                )
-                indices_tensor = tf.where(is_in_group, relative_indices, 0)
-                vals[f"indices{group_id}"] = indices_tensor
-
-            return vals
+        return vals
 
     # used in the data pipepline some day?
     def create_indices_w_temporal_sequence(self, vals, addLinearizationTensor=False):

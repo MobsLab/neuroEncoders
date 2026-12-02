@@ -17,7 +17,12 @@ import numpy as np
 import pandas as pd
 from numpy import max as np_max
 
-from neuroencoders.importData.epochs_management import inEpochsMask
+from neuroencoders.importData.adapters import auto_detect_adapter
+from neuroencoders.importData.epochs_management import (
+    inEpochsMask,
+    resolve_epochs,
+)
+from neuroencoders.importData.rawdata_parser import get_stride_from_args
 
 # Load custom code
 from neuroencoders.utils.global_classes import DataHelper as DataHelperClass
@@ -56,6 +61,8 @@ def main(args):
     else:
         jsonPath = None
 
+    flat_prior = getattr(args, "flat_prior", True)
+
     from neuroencoders.importData import rawdata_parser
     from neuroencoders.resultAnalysis import print_results
     from neuroencoders.transformData.linearizer import UMazeLinearizer
@@ -90,180 +97,234 @@ def main(args):
         nameExp=args.name,
         windowSize=windowSizeMS / 1000,
     )
-    # Select the data for testing
-    if mode != "decode":
-        try:
-            speedThresh = rawdata_parser.speed_filter(
-                ProjectPath.folder,
-                overWrite=args.redo and overWrite_speed_filter_and_linearization,
-                phase=args.phase,
-                window_range=2000,
-                force=True
-                if (args.phase is not None and not show_figures and not args.redo)
-                else False,
-            )
-        except Exception as e:
-            # If an IndexError occurs, it means that the speed filter failed
-            print(f"Error during speed filter: {e}")
-            args.phase = None
-            speedThresh = rawdata_parser.speed_filter(
-                ProjectPath.folder,
-                overWrite=args.redo and overWrite_speed_filter_and_linearization,
-                phase=args.phase,
-                force=False,
-            )
-            warn(
-                f'"IndexError" occurred for {ProjectPath.folder}, setting phase to None.'
-            )
-        rawdata_parser.select_epochs(
-            ProjectPath.folder,
-            overWrite=(
-                True
-                if (args.redo and args.phase is not None and redo_params)
-                else False
-            ),
-            phase=args.phase,
-            force=True if (args.phase is not None and not show_figures) else False,
-            # We set it to false to have the test set at the end!
-            find_best_sets=False,
-        )
-
-    # Create parameters
-    DataHelper = DataHelperClass(
-        ProjectPath.xml,
-        mode=mode,
-        target=args.target,
-        phase=args.phase,
-        nameExp=args.name,
-        windowSize=windowSizeMS / 1000,
-        force_ref=False,
-        isPredLoss=isPL,
-        load_at_init=True,  # we load a new params
-    )
-    helpers = [DataHelper]
-    if args.phase != "cond":
-        rawdata_parser.speed_filter(
-            ProjectPath.folder,
-            overWrite=args.redo and overWrite_speed_filter_and_linearization,
-            phase="cond",
-            template=args.phase,
-            window_range=2000,
-            force=True
-            if (args.phase is not None and not show_figures and not args.redo)
-            else False,
-            threshold=speedThresh,
-        )
-        rawdata_parser.select_epochs(
-            ProjectPath.folder,
-            overWrite=(
-                True
-                if (
-                    args.redo
-                    and args.phase is not None
-                    and redo_params
-                    and redo_all_params
+    if args.is_legacy_mobs:
+        # Select the data for testing
+        if mode != "decode":
+            try:
+                speedThresh = rawdata_parser.speed_filter(
+                    ProjectPath.folder,
+                    overWrite=args.redo and overWrite_speed_filter_and_linearization,
+                    phase=args.phase,
+                    window_range=2000,
+                    force=True
+                    if (args.phase is not None and not show_figures and not args.redo)
+                    else False,
                 )
-                else False
-            ),
-            phase="cond",
-            force=True if (args.phase is not None and not show_figures) else False,
-            find_best_sets=True,
-        )
-        DataHelper_cond = DataHelperClass(
+            except Exception as e:
+                # If an IndexError occurs, it means that the speed filter failed
+                print(f"Error during speed filter: {e}")
+                args.phase = None
+                speedThresh = rawdata_parser.speed_filter(
+                    ProjectPath.folder,
+                    overWrite=args.redo and overWrite_speed_filter_and_linearization,
+                    phase=args.phase,
+                    force=False,
+                )
+                warn(
+                    f'"IndexError" occurred for {ProjectPath.folder}, setting phase to None.'
+                )
+            rawdata_parser.select_epochs(
+                ProjectPath.folder,
+                overWrite=(
+                    True
+                    if (args.redo and args.phase is not None and redo_params)
+                    else False
+                ),
+                phase=args.phase,
+                force=True if (args.phase is not None and not show_figures) else False,
+                # We set it to false to have the test set at the end!
+                find_best_sets=False,
+            )
+
+        # Create parameters
+        DataHelper = DataHelperClass(
             ProjectPath.xml,
             mode=mode,
             target=args.target,
-            phase="cond",
+            phase=args.phase,
             nameExp=args.name,
             windowSize=windowSizeMS / 1000,
             force_ref=False,
             isPredLoss=isPL,
             load_at_init=True,  # we load a new params
         )
-        try:
-            # adding post test helper
-            rawdata_parser.speed_filter(
-                ProjectPath.folder,
-                overWrite=args.redo and overWrite_speed_filter_and_linearization,
-                phase="post",
-                template=args.phase,
-                window_range=2000,
-                force=True
-                if (args.phase is not None and not show_figures and not args.redo)
-                else False,
-                threshold=speedThresh,
-            )
-            rawdata_parser.select_epochs(
-                ProjectPath.folder,
-                overWrite=(
-                    True
-                    if (
-                        args.redo
-                        and args.phase is not None
-                        and redo_params
-                        and redo_all_params
-                    )
-                    else False
-                ),
-                phase="post",
-                force=True if (args.phase is not None and not show_figures) else False,
-                find_best_sets=True,
-            )
-            DataHelper_post = DataHelperClass(
-                ProjectPath.xml,
-                mode=mode,
-                target=args.target,
-                phase="post",
-                nameExp=args.name,
-                windowSize=windowSizeMS / 1000,
-                force_ref=False,
-                isPredLoss=isPL,
-                load_at_init=True,  # we load a new params
-            )
-            helpers = [DataHelper_cond, DataHelper_post, DataHelper]
-        except Exception as e:
-            print(f"Failed to create DataHelper post : {e}")
-            DataHelper_post = None
-            helpers = [DataHelper_cond, DataHelper]
+        helpers = [DataHelper]
+        if args.phase != "cond":
+            try:
+                rawdata_parser.speed_filter(
+                    ProjectPath.folder,
+                    overWrite=args.redo and overWrite_speed_filter_and_linearization,
+                    phase="cond",
+                    template=args.phase,
+                    window_range=2000,
+                    force=True
+                    if (args.phase is not None and not show_figures and not args.redo)
+                    else False,
+                    threshold=speedThresh,
+                )
+                rawdata_parser.select_epochs(
+                    ProjectPath.folder,
+                    overWrite=(
+                        True
+                        if (
+                            args.redo
+                            and args.phase is not None
+                            and redo_params
+                            and redo_all_params
+                        )
+                        else False
+                    ),
+                    phase="cond",
+                    force=True
+                    if (args.phase is not None and not show_figures)
+                    else False,
+                    find_best_sets=True,
+                )
+                DataHelper_cond = DataHelperClass(
+                    ProjectPath.xml,
+                    mode=mode,
+                    target=args.target,
+                    phase="cond",
+                    nameExp=args.name,
+                    windowSize=windowSizeMS / 1000,
+                    force_ref=False,
+                    isPredLoss=isPL,
+                    load_at_init=True,  # we load a new params
+                )
+                helpers.insert(0, DataHelper_cond)
+            except Exception as e:
+                print(f"Error during cond phase processing: {e}")
+                DataHelper_cond = None
+            try:
+                # adding post test helper
+                rawdata_parser.speed_filter(
+                    ProjectPath.folder,
+                    overWrite=args.redo and overWrite_speed_filter_and_linearization,
+                    phase="post",
+                    template=args.phase,
+                    window_range=2000,
+                    force=True
+                    if (args.phase is not None and not show_figures and not args.redo)
+                    else False,
+                    threshold=speedThresh,
+                )
+                rawdata_parser.select_epochs(
+                    ProjectPath.folder,
+                    overWrite=(
+                        True
+                        if (
+                            args.redo
+                            and args.phase is not None
+                            and redo_params
+                            and redo_all_params
+                        )
+                        else False
+                    ),
+                    phase="post",
+                    force=True
+                    if (args.phase is not None and not show_figures)
+                    else False,
+                    find_best_sets=True,
+                )
+                DataHelper_post = DataHelperClass(
+                    ProjectPath.xml,
+                    mode=mode,
+                    target=args.target,
+                    phase="post",
+                    nameExp=args.name,
+                    windowSize=windowSizeMS / 1000,
+                    force_ref=False,
+                    isPredLoss=isPL,
+                    load_at_init=True,  # we load a new params
+                )
+                helpers.insert(0, DataHelper_post)
+            except Exception as e:
+                print(f"Failed to create DataHelper post : {e}")
+                DataHelper_post = None
 
-    # 1. Fit ONE canonical Linearizer on the reference phase (`DataHelper` / `args.phase`)
-    Linearizer = UMazeLinearizer(
-        ProjectPath.folder,
-        phase=DataHelper.phase,
-        data_helper=DataHelper,
-        redo=args.redo and overWrite_speed_filter_and_linearization,
-    )
-    Linearizer.verify_linearization(
-        DataHelper.positions,
-        ProjectPath.folder,
-        overwrite=args.redo and overWrite_speed_filter_and_linearization,
-    )
-    l_function = Linearizer.pykeops_linearization
-
-    # 2. Apply the EXACT SAME `l_function` across all helpers (`pre`, `cond`, `post`)
-    for helper in helpers:
-        if min_speed is not None and max_speed is not None:
-            helper.force_speed_mask(min_speed, max_speed, l_function=l_function)
-
-        speedMask = helper.fullBehavior["Times"]["speedFilter"]
-        pos_time = helper.fullBehavior["positionTime"][:, 0]
-        epochMask = inEpochsMask(
-            pos_time,
-            helper.fullBehavior["Times"]["trainEpochs"],
+        # 1. Fit ONE canonical Linearizer on the reference phase (`DataHelper` / `args.phase`)
+        Linearizer = UMazeLinearizer(
+            ProjectPath.folder,
+            phase=DataHelper.phase,
+            data_helper=DataHelper,
+            redo=args.redo and overWrite_speed_filter_and_linearization,
         )
-        totMask = speedMask * epochMask
-        full_training_true_positions = helper.fullBehavior["Positions"][totMask]
+        Linearizer.verify_linearization(
+            DataHelper.positions,
+            ProjectPath.folder,
+            overwrite=args.redo and overWrite_speed_filter_and_linearization,
+        )
+        l_function = Linearizer.pykeops_linearization
 
-        Linearizer.plot_linearization_variable(
-            full_training_true_positions / np_max(full_training_true_positions),
-            folder=ProjectPath.folder,
-            show=show_figures,
-            training=True,
+        # 2. Apply the EXACT SAME `l_function` across all helpers (`pre`, `cond`, `post`)
+        for helper in helpers:
+            if min_speed is not None and max_speed is not None:
+                helper.force_speed_mask(min_speed, max_speed, l_function=l_function)
+
+            speedMask = helper.fullBehavior["Times"]["speedFilter"]
+            pos_time = helper.fullBehavior["positionTime"][:, 0]
+            epochMask = inEpochsMask(
+                pos_time,
+                helper.fullBehavior["Times"]["trainEpochs"],
+            )
+            totMask = speedMask * epochMask
+            full_training_true_positions = helper.fullBehavior["Positions"][totMask]
+
+            Linearizer.plot_linearization_variable(
+                full_training_true_positions / np_max(full_training_true_positions),
+                folder=ProjectPath.folder,
+                show=show_figures,
+                training=True,
+            )
+
+            helper.get_true_target(
+                windowSizeMS,
+                l_function,
+                in_place=True,
+                show=show_figures,
+                speedMask=True,
+            )
+
+    else:
+        adapter = auto_detect_adapter(
+            ProjectPath.folder,
+            dataset_format=args.dataset_format,
+            session_mode=args.session_mode,
+        )
+        epoch_mode = (
+            "manual"
+            if args.manual_epochs
+            else (
+                "cross_session"
+                if (args.train_sessions or args.test_sessions)
+                else "auto"
+            )
+        )
+        resolved_epochs = resolve_epochs(
+            adapter,
+            mode=epoch_mode,
+            train_sessions=args.train_sessions,
+            test_sessions=args.test_sessions,
+            interactive=args.manual_epochs,
         )
 
-        helper.get_true_target(
-            windowSizeMS, l_function, in_place=True, show=show_figures, speedMask=True
+        DataHelper = DataHelperClass(
+            ProjectPath.xml,
+            mode=mode,
+            target=args.target,
+            phase=args.phase,
+            nameExp=args.name,
+            windowSize=windowSizeMS / 1000,
+            force_ref=False,
+            isPredLoss=isPL,
+            load_at_init=False,
+            adapter=adapter,
+            epochs=resolved_epochs,
         )
+        DataHelper_cond = None
+        DataHelper_post = None
+        Linearizer = None
+        l_function = None  # Open-field 2D decoding, no U-Maze linearization
 
     if windowSizeMS >= 504:
         batch_size = 32
@@ -315,30 +376,12 @@ def main(args):
             "You must provide either a striding (-s) or a striding factor (-sfact) argument."
         )
 
-    if args.striding_factor is None:
-        windowStride = args.striding
-        strideFactor = round(windowSizeMS / 1000 / windowStride, 4)
-        # check if windowStride is an integer, if not raise an error
-        if not strideFactor.is_integer():
-            raise ValueError(
-                f"The {args.window}ms window size is not compatible with the {args.striding}ms stride."
-            )
-    else:
-        strideFactor = args.striding_factor
-        windowStride = round(windowSizeMS / 1000 / strideFactor, 4)
-        if windowStride < 0.036:
-            warn(
-                f"The selected striding factor of {strideFactor} is too high for the selected window size of {args.window}s (would make a windowStride of {windowStride}). Setting striding to 36ms."
-            )
-            windowStride = 0.036
-            if windowSizeMS / 1000 == 0.036:
-                # this way we dont have to recreate them.
-                strideFactor = 1
-        # check if windowStride is a valid ms value, if not raise an error
-        if not (1000 * windowStride).is_integer():
-            raise ValueError(
-                f"The {args.window}ms window size is not compatible with the {strideFactor} striding factor."
-            )
+    windowStride, strideFactor = get_stride_from_args(
+        winMS=windowSizeMS,
+        striding_factor=args.striding_factor,
+        striding=args.striding,
+    )
+
     strideFactor = int(strideFactor)
 
     # Training, testing, and preparing network for online setup
@@ -368,7 +411,7 @@ def main(args):
 
         try:
             bayes_cfg = BayesTraining.DecoderConfig(
-                uniform_prior=getattr(args, "flat_prior", True) or True,
+                uniform_prior=flat_prior,
                 decoding_mode="argmax",
                 exact_window_alignment=True,
                 window_anchor="center",
@@ -412,14 +455,17 @@ def main(args):
                     True,
                     f"bayes_featurePred_{args.phase}.csv",
                 ),
-                (
-                    "cond",
-                    DataHelper_cond.fullBehavior,
-                    True,
-                    True,
-                    "bayes_featurePred_cond.csv",
-                ),
             ]
+            if DataHelper_cond is not None:
+                eval_plan.append(
+                    (
+                        "cond",
+                        DataHelper_cond.fullBehavior,
+                        True,
+                        True,
+                        "bayes_featurePred_cond.csv",
+                    )
+                )
             if DataHelper_post is not None:
                 eval_plan.append(
                     (
@@ -568,20 +614,20 @@ def main(args):
             )
 
             ### Compare and align conditioning waveforms
-            WFCCond = WaveFormComparator(
-                ProjectPath,
-                Parameters,
-                DataHelper_cond.fullBehavior,
-                useTrain=True,
-                useTest=True,
-                useAll=True,
-                windowSizeMS=windowSizeMS,
-                phase="cond",
-                strideFactor=strideFactor,
-            )
-            WFCCond.save_alignment_tools(
-                TrainerBayes, l_function, windowSizeMS=windowSizeMS, redo=True
-            )
+            if DataHelper_cond is not None:
+                WFCCond = WaveFormComparator(
+                    ProjectPath,
+                    Parameters,
+                    DataHelper_cond.fullBehavior,
+                    useTrain=True,
+                    useTest=True,
+                    windowSizeMS=windowSizeMS,
+                    phase="cond",
+                    strideFactor=strideFactor,
+                )
+                WFCCond.save_alignment_tools(
+                    TrainerBayes, l_function, windowSizeMS=windowSizeMS, redo=True
+                )
 
             if DataHelper_post is not None:
                 ### Compare and align PostTests waveforms
@@ -606,23 +652,64 @@ def main(args):
         from neuroencoders.importData.juliaData.julia_data_parser import (
             julia_spike_filter,
         )
+        from neuroencoders.importData.rawdata_parser import build_tfrec_from_adapter
         from neuroencoders.openEphysExport.generate_json import generate_json
 
         folderCode = os.path.dirname(jD.__file__) + os.path.sep
 
-        print(
-            f"Starting julia spike filtering with striding {windowStride}s and window size {args.window}s (stride factor was fixed at {strideFactor})."
-        )
-        julia_spike_filter(
-            ProjectPath,
-            folderCode,
-            windowSize=windowSizeMS / 1000,
-            windowStride=windowStride,  # This way the striding is always 36ms-based
-            strideFactor=strideFactor,
-            redo=False,
-            BUFFERSIZE=432000,
-        )
-
+        tfrec_dir = os.path.join(ProjectPath.folder, "dataset")
+        for winMS in windowSizeMSlist:
+            tmp_stride, tmp_factor = get_stride_from_args(
+                winMS=winMS,
+                striding_factor=args.striding_factor,
+                striding=args.striding,
+            )
+            if args.is_legacy_mobs and not args.tfrec_subsets:
+                julia_spike_filter(
+                    ProjectPath,
+                    folderCode,
+                    windowSize=winMS / 1000,
+                    windowStride=tmp_stride,
+                    strideFactor=tmp_factor,
+                    redo=False,
+                    BUFFERSIZE=432000,
+                )
+            elif adapter is not None:
+                if args.tfrec_subsets:
+                    for sub in args.tfrec_subsets:
+                        if (
+                            resolved_epochs
+                            and sub in resolved_epochs
+                            and len(resolved_epochs[sub]) > 0
+                        ):
+                            build_tfrec_from_adapter(
+                                adapter,
+                                output_dir=tfrec_dir,
+                                window_size=winMS / 1000,
+                                window_stride=tmp_stride,
+                                stride_factor=tmp_factor,
+                                epochs=resolved_epochs[sub],
+                                subset_name=sub,
+                            )
+                else:
+                    valid_epochs = (
+                        resolved_epochs.get("valid")
+                        if isinstance(resolved_epochs, dict)
+                        else None
+                    )
+                    build_tfrec_from_adapter(
+                        adapter,
+                        output_dir=tfrec_dir,
+                        window_size=winMS / 1000,
+                        window_stride=tmp_stride,
+                        stride_factor=tmp_factor,
+                        epochs=valid_epochs,
+                        subset_name=None,
+                    )
+            else:
+                raise RuntimeError(
+                    "No spike filter path available: legacy MOBS is disabled and no adapter is loaded."
+                )
         # Network
         max_nb_spikes = get_max_nb_spikes(windowSizeMS)
 
@@ -671,6 +758,11 @@ def main(args):
                 )
             )
             resume_aligned = cp_exists and not finished_exists and not args.redo
+            print(
+                "arrived at training. Breaking & returning to get next pipeline tfrec"
+            )
+            return
+
             NNTrainer.train(
                 DataHelper.fullBehavior,
                 windowSizeMS=windowSizeMSlist,
@@ -816,7 +908,7 @@ def main(args):
                 )
             )
             or args.redo
-        ):
+        ) and DataHelper_cond is not None:
             print("Testing conditioning set")
             NNTrainer.test(
                 DataHelper_cond.fullBehavior,
@@ -1465,6 +1557,47 @@ if __name__ == "__main__":
             action="store_true",
             help="defines whether to use multi-token transformer (one token per spike group) or single-token transformer (one token for all spike groups)",
         )
+        p.add_argument(
+            "--format",
+            dest="dataset_format",
+            type=str,
+            choices=["auto", "mobs", "hc2", "hc3", "neuroscope"],
+            default="auto",
+            help="Dataset format. 'auto' preserves legacy MOBS behavior.",
+        )
+        p.add_argument(
+            "--session_mode",
+            type=str,
+            choices=["auto", "single", "multi"],
+            default="auto",
+            help="For hc-2/hc-3: 'single' for one .dat, 'multi' to concatenate an animal folder.",
+        )
+        p.add_argument(
+            "--train_sessions",
+            type=str,
+            nargs="+",
+            default=None,
+            help="Session names to use for training (e.g., ec013.527).",
+        )
+        p.add_argument(
+            "--test_sessions",
+            type=str,
+            nargs="+",
+            default=None,
+            help="Session names to use for testing (e.g., ec013.528).",
+        )
+        p.add_argument(
+            "--manual_epochs",
+            action="store_true",
+            help="Select train/test epochs by hand on an interactive figure.",
+        )
+        p.add_argument(
+            "--tfrec_subsets",
+            type=str,
+            nargs="+",
+            default=None,
+            help="Build epoch-scoped TFRecords (e.g., --tfrec_subsets train test).",
+        )
 
         if cmd == "bayes":
             p.add_argument(
@@ -1508,61 +1641,46 @@ if __name__ == "__main__":
     if args.mode == "decode":
         print("Decoding of full dataset \n")
 
-    if not (
-        os.path.isfile(
-            os.path.abspath(
-                os.path.expanduser(
-                    os.path.split(args.path)[0] + os.path.sep + "nnBehavior.mat"
-                )
+    data_dir = args.path if os.path.isdir(args.path) else os.path.split(args.path)[0]
+    mobs_markers = (
+        "nnBehavior.mat",
+        "behavResources.mat",
+        "ExpeInfo.mat",
+        "SpikeData.mat",
+    )
+    has_mobs_files = os.path.isdir(data_dir) and any(
+        os.path.isfile(os.path.join(data_dir, f)) for f in mobs_markers
+    )
+    is_legacy_mobs = args.dataset_format == "mobs" or (
+        args.dataset_format == "auto" and has_mobs_files
+    )
+    args.is_legacy_mobs = False  # is_legacy_mobs
+    args.is_legacy_mobs = args.dataset_format == "auto"
+
+    if is_legacy_mobs:
+        if not os.path.isfile(os.path.join(data_dir, "nnBehavior.mat")):
+            subprocess.run(
+                [
+                    os.path.join(os.path.dirname(__file__), "getTsdFeature.sh"),
+                    os.path.abspath(os.path.expanduser(args.path.strip("'"))),
+                    "'" + args.target + "'",
+                ]
             )
-        )
-    ):
-        # Get the tsd feature, i.e. a nnBehavior.mat file from the tsd feature.
-        # The target is the name of the feature to be decoded, will default to the position.
-        subprocess.run(
-            [
-                os.path.join(os.path.dirname(__file__), "getTsdFeature.sh"),
-                os.path.abspath(os.path.expanduser(args.path.strip("'"))),
-                "'" + args.target + "'",
-            ]
-        )
-    if not (
-        os.path.isfile(
-            os.path.abspath(
-                os.path.expanduser(
-                    os.path.join(os.path.split(args.path)[0], "nnBehavior.mat")
-                )
+        if not os.path.isfile(os.path.join(data_dir, "nnBehavior.mat")):
+            subprocess.run(
+                [
+                    os.path.join(os.path.dirname(__file__), "getRipple.sh"),
+                    os.path.abspath(os.path.expanduser(args.path.strip("'"))),
+                ]
             )
-        )
-    ):
-        # Get the tsd feature, i.e. a nnBehavior.mat file from the tsd feature.
-        # The target is the name of the feature to be decoded, will default to the position.
-        subprocess.run(
-            [
-                os.path.join(os.path.dirname(__file__), "getRipple.sh"),
-                os.path.abspath(os.path.expanduser(args.path.strip("'"))),
-            ]
-        )
-    if not (
-        os.path.isfile(
-            os.path.abspath(
-                os.path.expanduser(
-                    os.path.split(args.path)[0]
-                    + os.path.sep
-                    + "optional_nnBehavior.mat"
-                )
+        if not os.path.isfile(os.path.join(data_dir, "optional_nnBehavior.mat")):
+            subprocess.run(
+                [
+                    os.path.join(os.path.dirname(__file__), "addTsdFeature.sh"),
+                    os.path.abspath(os.path.expanduser(args.path.strip("'"))),
+                    "'" + args.target + "'",
+                ]
             )
-        )
-    ):
-        # Get the tsd feature, i.e. a nnBehavior.mat file from the tsd feature.
-        # The target is the name of the feature to be decoded, will default to the position.
-        subprocess.run(
-            [
-                os.path.join(os.path.dirname(__file__), "addTsdFeature.sh"),
-                os.path.abspath(os.path.expanduser(args.path.strip("'"))),
-                "'" + args.target + "'",
-            ]
-        )
     print()
 
     main(args)

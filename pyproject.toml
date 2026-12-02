@@ -57,6 +57,8 @@ dependencies = [
     "hdf5plugin>=7.1.0",
     "zstd>=1.5.7.2",
     "certifi>=2026.5.20",
+    "pytest>=9.0.3",
+    "spikeinterface[full]>=0.104.3",
 ]
 
 [project.optional-dependencies]

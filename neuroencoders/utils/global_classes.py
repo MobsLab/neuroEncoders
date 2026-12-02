@@ -49,6 +49,12 @@ from shapely import MultiPoint, Polygon
 from statannotations.Annotator import Annotator
 
 from neuroencoders.importData import epochs_management as ep
+from neuroencoders.importData.adapters import (
+    DatasetAdapter,
+    MobsLegacyAdapter,
+    auto_detect_adapter,
+)
+from neuroencoders.importData.epochs_management import intervalset_to_array
 from neuroencoders.importData.rawdata_parser import get_behavior, get_params
 from neuroencoders.utils.management import get_git_info
 from neuroencoders.utils.wrappers import LazySleepScoring, PicklableMemmap
@@ -417,6 +423,10 @@ class DataHelper(Project):
         mode: Optional[str] = None,
         target: Optional[str] = None,
         *args,
+        dataset_format: str = "auto",
+        session_mode: str = "auto",
+        adapter: Optional[DatasetAdapter] = None,
+        epochs: Optional[List[Tuple[float, float]]] = None,
         **kwargs,
     ):
         """
@@ -471,24 +481,84 @@ class DataHelper(Project):
         self.suffix = f"_{self.phase}" if self.phase is not None else ""
 
         self.list_channels, self.samplingRate, self.nChannels = get_params(self.xml)
-        if self.mode == "decode":
-            self.fullBehavior = get_behavior(
-                self.folder, getfilterSpeed=False, decode=True, phase=self.phase
+        self.adapter = adapter
+        if self.adapter is not None and not isinstance(self.adapter, MobsLegacyAdapter):
+            beh = self.adapter.load_behavior()
+            beh_vals = np.asarray(beh.values, dtype=np.float32)
+            if beh_vals.ndim == 1:
+                beh_vals = beh_vals[:, None]
+            n_pos_cols = (
+                min(2, beh_vals.shape[1])
+                if beh_vals.ndim == 2 and beh_vals.shape[1] > 0
+                else 0
             )
+            pos_2d = (
+                beh_vals[:, :n_pos_cols].copy()
+                if n_pos_cols > 0
+                else np.empty((len(beh.t), 0), dtype=np.float32)
+            )
+            hd = beh.values[:, 2:3] if beh.values.shape[1] >= 3 else None
+            if (
+                hd is not None
+                and self.target
+                and "headdirection" in self.target.lower()
+            ):
+                pos_target = np.hstack([pos_2d, hd])
+            else:
+                pos_target = pos_2d
+
+            train_ep = (
+                intervalset_to_array(epochs["train"])
+                if isinstance(epochs, dict) and "train" in epochs
+                else np.empty((0, 2))
+            )
+            test_ep = (
+                intervalset_to_array(epochs["test"])
+                if isinstance(epochs, dict) and "test" in epochs
+                else np.empty((0, 2))
+            )
+            valid_pos = (
+                ~np.any(np.isnan(pos_2d), axis=1)
+                if pos_2d.size > 0
+                else np.zeros(len(beh.t), dtype=bool)
+            )
+            self.fullBehavior = {
+                "Positions": pos_target.copy(),
+                "old_positions": pos_2d.copy(),
+                "positionTime": np.asarray(beh.t)[:, None],
+                "HeadDirection": beh_vals[:, 2:3] if beh_vals.shape[1] >= 3 else None,
+                "Times": {
+                    "trainEpochs": train_ep,
+                    "testEpochs": test_ep,
+                    "speedFilter": valid_pos,
+                },
+            }
+            self.positions = self.fullBehavior["Positions"]
+            self.old_positions = self.fullBehavior["Positions"]
+            self.positionTime = self.fullBehavior["positionTime"]
         else:
-            self.fullBehavior = get_behavior(self.folder, phase=self.phase)
-        self.positions = self.fullBehavior["Positions"]
-        # we compute the true target on-the-fly
-        self.positionTime = self.fullBehavior["positionTime"]
+            # Legacy MOBS path
+            self.fullBehavior = get_behavior(
+                self.folder,
+                phase=self.phase,
+                getfilterSpeed=self.mode != "decode",
+                decode=self.mode == "decode",
+            )
+            self.positions = self.fullBehavior["Positions"]
+            self.positionTime = self.fullBehavior["positionTime"]
 
-        self.stopTime = self.positionTime[
-            -1
-        ]  # max(self.epochs["train"] + self.epochs["test"])
-        self.startTime = self.positionTime[0]
-
+        pos_time_flat = np.asarray(self.positionTime).ravel()
+        if pos_time_flat.size > 0:
+            self.stopTime = float(pos_time_flat[-1])
+        else:
+            rec = self.adapter.load_recording() if self.adapter is not None else None
+            if rec is not None and getattr(self, "samplingRate", None):
+                self.stopTime = float(rec.get_num_frames()) / float(self.samplingRate)
+            else:
+                self.stopTime = 0.0
         if (
             not self.isPredLoss
-            and len(self.fullBehavior["Times"]["lossPredSetEpochs"]) > 0
+            and len(self.fullBehavior["Times"].get("lossPredSetEpochs", [])) > 0
         ):
             self.fullBehavior["Times"]["old_trainEpochs"] = self.fullBehavior["Times"][
                 "trainEpochs"
@@ -496,7 +566,7 @@ class DataHelper(Project):
             self.fullBehavior["Times"]["trainEpochs"] = np.concatenate(
                 (
                     self.fullBehavior["Times"]["trainEpochs"],
-                    self.fullBehavior["Times"]["lossPredSetEpochs"],
+                    self.fullBehavior["Times"].get("lossPredSetEpochs", []),
                 )
             )
             print(
@@ -509,11 +579,35 @@ class DataHelper(Project):
         self.fix_tracking()
         self.get_maze_limits()
         self._define_maze_zones()
-        self._get_ref_and_xy(phase=self.phase, force=self.force_ref)
-        self.get_freeze_epochs()
-        self.get_ripples_epochs()
-        self.get_stim_epochs()
-        self._compute_zone_epochs()
+        try:
+            self._get_ref_and_xy(phase=self.phase, force=self.force_ref)
+            self.get_freeze_epochs()
+            self.get_ripples_epochs()
+            self.get_stim_epochs()
+            self._compute_zone_epochs()
+        except Exception as e:
+            warn(f"Error in DataHelper initialization: {e}")
+
+        if self.adapter is None and self.dataPath is not None:
+            try:
+                self.adapter = auto_detect_adapter(
+                    self.dataPath,
+                    dataset_format=dataset_format,
+                    session_mode=session_mode,
+                )
+            except FileNotFoundError:
+                self.adapter = None
+
+        if self.adapter is not None:
+            self._sync_geometry_from_adapter()
+
+    def _sync_geometry_from_adapter(self):
+        """Auto-populate nGroups, nChannelsPerGroup, and channelGroups."""
+        geom = self.adapter.get_geometry()
+        self._adapter_geometry = geom
+        self.list_channels = geom.channel_groups
+        self.maxChannelsPerGroup = geom.max_channels_per_group
+        self.samplingRate = geom.sampling_frequency
 
     @classmethod
     def load(cls, path: str, phase: Optional[str] = None):
@@ -982,16 +1076,24 @@ class DataHelper(Project):
 
         assert positions.shape[1] == 2, "positions must have 2 dimensions"
 
-        # conduct the maze limits ONLY during train/test epochs
-        train_mask = ep.inEpochsMask(
-            self.positionTime, self.fullBehavior["Times"]["trainEpochs"]
-        ).flatten()
-        test_mask = ep.inEpochsMask(
-            self.positionTime, self.fullBehavior["Times"]["testEpochs"]
-        ).flatten()
-        train_test_mask = np.logical_or(train_mask, test_mask)
-        positions = positions[train_test_mask, :2]
+        train_ep = self.fullBehavior["Times"].get("trainEpochs", np.empty((0, 2)))
+        test_ep = self.fullBehavior["Times"].get("testEpochs", np.empty((0, 2)))
 
+        train_mask = (
+            ep.inEpochsMask(self.positionTime, train_ep).flatten()
+            if len(train_ep) > 0
+            else np.zeros(len(positions), dtype=bool)
+        )
+        test_mask = (
+            ep.inEpochsMask(self.positionTime, test_ep).flatten()
+            if len(test_ep) > 0
+            else np.zeros(len(positions), dtype=bool)
+        )
+        train_test_mask = np.logical_or(train_mask, test_mask)
+        if train_test_mask.shape[0] == positions.shape[0] and np.any(train_test_mask):
+            positions = positions[train_test_mask, :2]
+        else:
+            positions = positions[~np.any(np.isnan(positions[:, :2]), axis=1), :2]
         lower_left_mask = (positions[:, 1] < 0.75) & (positions[:, 0] < 0.5)
         lower_right_mask = (positions[:, 1] < 0.75) & (positions[:, 0] > 0.5)
         lower_left_positions_x = positions[lower_left_mask, 0]
@@ -1976,10 +2078,23 @@ class DataHelper(Project):
         """
         import pandas as pd
 
-        MovAccTsd = Tsd(
-            t=self.fullBehavior["MovTimes"].flatten(),
-            d=self.fullBehavior["MovAcc"].flatten(),
-        )
+        try:
+            MovAccTsd = Tsd(
+                t=self.fullBehavior["MovTimes"].flatten(),
+                d=self.fullBehavior["MovAcc"].flatten(),
+            )
+        except (KeyError, AttributeError):
+            try:
+                freeze_epochs = self.fullBehavior["Times"]["FreezeEpoch"]
+                warn(
+                    "Movement acceleration data not found in fullBehavior. Returning FreezeEpoch from nnBehavior.mat."
+                )
+                return freeze_epochs
+            except:
+                warn(
+                    "Nor Movement acceleration data nor nnBehavior.mat found. Returning empty FreezeEpoch."
+                )
+                return [[], []]
 
         # 2. Smoothing (Equivalent to runmean)
         # We use pandas rolling mean on the tsd data
@@ -2965,11 +3080,13 @@ class Params:
                     print("Loading existing Params from pickle file...")
                     loaded._copy_from_helper(helper)
                     # WARNING: re initialize for method vs attribute, idk why this was done this way in the first place
-                    loaded.nGroups = (
-                        helper.nGroups()
-                    )  # number of anatomical spiking groups
+                    loaded.nGroups_groups = (
+                        helper.nGroups() if callable(helper.nGroups) else helper.nGroups
+                    )
                     loaded.dimOutput = (
                         helper.dim_output()
+                        if callable(helper.dim_output)
+                        else helper.dim_output
                     )  # dimension of what needs to be predicted
                     loaded.originalDimOutput = (
                         helper.old_positions.shape[1]
@@ -2978,6 +3095,8 @@ class Params:
                     )  # original dimension
                     loaded.nChannelsPerGroup = (
                         helper.numChannelsPerGroup()
+                        if callable(helper.numChannelsPerGroup)
+                        else helper.numChannelsPerGroup
                     )  # number of channels per "spiking" anatomical group
                     for k, v in kwargs.items():
                         setattr(loaded, k, v)
@@ -3077,16 +3196,36 @@ class Params:
         self.all_args = kwargs.get("all_args", None)
         self.mixed_loss = kwargs.get("mixed_loss", False)
         self.git_info = get_git_info()
-        self.nGroups = helper.nGroups()  # number of anatomical spiking groups
-        self.dimOutput = helper.dim_output()  # dimension of what needs to be predicted
-        self.originalDimOutput = (
-            helper.old_positions.shape[1]
-            if hasattr(helper, "old_positions")
-            else helper.dim_output()
-        )  # original dimension
-        self.nChannelsPerGroup = (
-            helper.numChannelsPerGroup()
-        )  # number of channels per "spiking" anatomical group
+        try:
+            self.nGroups = helper.nGroups()  # number of anatomical spiking groups
+        except:
+            self.nGroups = helper.nGroups
+        try:
+            self.dimOutput = (
+                helper.dim_output()
+            )  # dimension of what needs to be predicted
+        except:
+            self.dimOutput = helper.dim_output
+
+        try:
+            self.originalDimOutput = (
+                helper.old_positions.shape[1]
+                if hasattr(helper, "old_positions")
+                else helper.dim_output()
+            )  # original dimension
+        except:
+            self.originalDimOutput = (
+                helper.old_positions.shape[1]
+                if hasattr(helper, "old_positions")
+                else helper.dim_output
+            )
+
+        try:
+            self.nChannelsPerGroup = (
+                helper.numChannelsPerGroup()
+            )  # number of channels per "spiking" anatomical group
+        except:
+            self.nChannelsPerGroup = helper.numChannelsPerGroup
         self.length = 0
         self.target = (
             helper.target

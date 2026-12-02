@@ -26,15 +26,24 @@ optional = struct();
 disp('Data Loaded.')
 optional.start_freeze = Start(Behavior.("FreezeEpoch"),'s');
 optional.stop_freeze = Stop(Behavior.("FreezeEpoch"), 's');
-optional.start_stim = Start(Behavior.("StimEpoch"), 's');
-optional.stop_stim = Stop(Behavior.("StimEpoch"), 's');
+try
+    optional.start_stim = Start(Behavior.("StimEpoch"), 's');
+    optional.stop_stim = Stop(Behavior.("StimEpoch"), 's');
+catch
+    disp('No StimEpoch found in the tsd file.')
+end
+
 optional.PosMat = Behavior.("PosMatInit");
 try
     optional.MovTimes = Range(Behavior.("MovAcctsd"), 's');
     optional.MovAcc = Data(Behavior.("MovAcctsd"));
 catch
-    optional.MovTimes = Range(Behavior.("MovAccTsd"), 's');
-    optional.MovAcc = Data(Behavior.("MovAccTsd"));
+    try
+        optional.MovTimes = Range(Behavior.("MovAccTsd"), 's');
+        optional.MovAcc = Data(Behavior.("MovAccTsd"));
+    catch
+        disp('No MovAccTsd or MovAcctsd found in the tsd file.')
+    end
 end
 
 try
@@ -43,8 +52,12 @@ try
 
         optional.tRipples = Range(SWR.tRipples, 's');
     catch
-        SWR=importdata(strcat(folderData,'Ripples.mat'));
-        optional.tRipples = Range(SWR.tRipples, 's');
+        try
+            SWR=importdata(strcat(folderData,'Ripples.mat'));
+            optional.tRipples = Range(SWR.tRipples, 's');
+        catch
+            disp ('No SWR.mat or Ripples.mat found in the folder.')
+        end
     end
 catch
     disp('No SWR data found, skipping tRipples extraction.');

@@ -2,19 +2,272 @@
 import os
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
 from tkinter import Button, Entry, Label, Toplevel
-from typing import Literal, Optional
+from typing import List, Literal, Optional, Union
 from warnings import warn
 
 import matplotlib as mplt
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import pynapple as nap
 import tables
+import tensorflow as tf
+from scipy.signal import lfilter
 
 # Custom codes
 from neuroencoders.importData import epochs_management as ep
 from neuroencoders.simpleBayes.butils import kdenD
+
+
+def _float_feature(values) -> tf.train.Feature:
+    arr = np.asarray(values, dtype=np.float32).ravel()
+    return tf.train.Feature(float_list=tf.train.FloatList(value=arr))
+
+
+def _int64_feature(values) -> tf.train.Feature:
+    arr = np.asarray(values, dtype=np.int64).ravel()
+    return tf.train.Feature(int64_list=tf.train.Int64List(value=arr))
+
+
+def _highpass_iir_350hz(traces: np.ndarray, sr: float) -> np.ndarray:
+    """Matches Julia's 1-pole 350 Hz high-pass IIR filter."""
+    alpha = np.float32(np.exp(-2.0 * np.pi * 350.0 / sr))
+    beta = np.float32(1.0 - alpha)
+    # y[n] = x[n] - s[n], where s[n] = alpha*s[n-1] + beta*x[n]
+    # Transfer function: H(z) = (1 - beta) * (1 - z^-1) / (1 - alpha * z^-1)
+    # Equivalent to: lowpass = lfilter([beta], [1, -alpha], x); highpass = x - lowpass
+    lowpass = lfilter([beta], [1.0, -alpha], traces, axis=0).astype(np.float32)
+    return (traces - lowpass).astype(np.float32)
+
+
+def _fixed_pos_for_schema(pos_val: np.ndarray, expected_len: int = 2) -> np.ndarray:
+    arr = np.asarray(pos_val, dtype=np.float32).ravel()
+    if arr.size == expected_len:
+        return arr
+    if arr.size > expected_len:
+        return arr[:expected_len]
+    out = np.zeros(expected_len, dtype=np.float32)
+    out[: arr.size] = arr
+    return out
+
+
+def get_stride_from_args(
+    winMS, striding_factor: Optional[int] = None, striding: Optional[float] = None
+) -> List[Union[float, int]]:
+    if striding_factor is None:
+        windowStride = striding
+        strideFactor = round(winMS / 1000 / windowStride, 4)
+        # check if windowStride is an integer, if not raise an error
+        if not strideFactor.is_integer():
+            raise ValueError(
+                f"The {winMS}ms window size is not compatible with the {striding}ms stride."
+            )
+    else:
+        strideFactor = striding_factor
+        windowStride = round(winMS / 1000 / strideFactor, 4)
+        if windowStride < 0.036:
+            warn(
+                f"The selected striding factor of {strideFactor} is too high for the selected window size of {winMS}s (would make a windowStride of {windowStride}). Setting striding to 36ms."
+            )
+            windowStride = 0.036
+            if winMS / 1000 == 0.036:
+                # this way we dont have to recreate them.
+                strideFactor = 1
+        # check if windowStride is a valid ms value, if not raise an error
+        if not (1000 * windowStride).is_integer():
+            raise ValueError(
+                f"The {winMS}ms window size is not compatible with the {strideFactor} striding factor."
+            )
+    return windowStride, strideFactor
+
+
+def build_tfrec_from_adapter(
+    adapter,
+    output_dir: Union[str, Path],
+    window_size: float = 0.108,
+    window_stride: float = 0.036,
+    stride_factor: int = 3,
+    epochs: Optional[nap.IntervalSet] = None,
+    subset_name: Optional[str] = None,
+    threshold_std: float = 3.0,
+    chunk_duration_s: float = 20.0,
+    max_time_tolerance: float = 0.1,
+) -> Path:
+    """
+    Epoch-scoped Python/SpikeInterface equivalent of `spikeFilter_withStride.jl`.
+    Writes TFRecords with the exact feature schema expected by `an_network.py`:
+      pos_index, pos, length, groups, time, time_behavior, indexInDat, group0..group{G-1}
+    """
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    win_ms = round(window_size * 1000)
+    base = (
+        f"dataset_stride{win_ms}"
+        if stride_factor == 1
+        else f"dataset_stride{win_ms}_factor{stride_factor}"
+    )
+    fname = f"{base}_{subset_name}.tfrec" if subset_name else f"{base}.tfrec"
+    tfrec_path = output_dir / fname
+
+    rec = adapter.load_recording()
+    if rec is None:
+        raise RuntimeError(
+            f"{type(adapter).__name__}.load_recording() returned None for {adapter.data_path}"
+        )
+    geom = adapter.get_geometry()
+    behavior = adapter.load_behavior()
+
+    sr = geom.sampling_frequency
+    total_frames = rec.get_num_frames()
+    n_groups = geom.n_groups
+    warmup_samples = 2000
+    refractory = 14
+
+    if epochs is None:
+        epochs = nap.IntervalSet(start=[0.0], end=[total_frames / sr])
+
+    beh_t = np.asarray(behavior.t, dtype=np.float64)
+    beh_vals = np.asarray(behavior.values, dtype=np.float32)
+    if beh_vals.ndim == 1:
+        beh_vals = beh_vals[:, None]
+    target_dim = beh_vals.shape[1] if len(beh_vals) > 0 else 2
+
+    with tf.io.TFRecordWriter(str(tfrec_path)) as writer:
+        for start_s, end_s in zip(epochs.start, epochs.end):
+            f_start = max(0, int(round(start_s * sr)))
+            f_end = min(total_frames, int(round(end_s * sr)))
+            chunk_frames = max(int(chunk_duration_s * sr), 4000)
+
+            for c_start in range(f_start, f_end, chunk_frames):
+                c_end = min(f_end, c_start + chunk_frames)
+                if c_end - c_start <= 32:
+                    continue
+
+                # Include warmup before chunk and 16-sample margin after for waveform extraction
+                read_start = max(0, c_start - warmup_samples)
+                read_end = min(total_frames, c_end + 16)
+                offset = c_start - read_start
+                chunk_len = c_end - c_start
+
+                raw = rec.get_traces(start_frame=read_start, end_frame=read_end).astype(
+                    np.float32
+                ) * np.float32(0.195)
+                filt = _highpass_iir_350hz(raw, sr)
+
+                # Collect spikes across all groups in this chunk: (global_idx, time, group_idx, waveform)
+                chunk_spikes = []
+                for g_idx, ch_ids in enumerate(geom.channel_groups):
+                    grp_full = filt[:, ch_ids]
+                    grp_chunk = grp_full[offset : offset + chunk_len]
+                    thresh = (
+                        threshold_std * np.std(grp_chunk, axis=0, keepdims=True) + 1e-6
+                    )
+
+                    below = grp_chunk < -thresh
+                    any_below = np.any(below, axis=1)
+                    # Rising edge of threshold crossing (matches Julia's noPreviousSpike * possibleSpike)
+                    prev_none = np.concatenate([[True], ~any_below[:-1]])
+                    candidates = np.where(any_below & prev_none)[0]
+
+                    last_idx = -refractory - 1
+                    for local_idx in candidates:
+                        if local_idx - last_idx <= refractory:
+                            continue
+                        full_idx = offset + local_idx
+                        if full_idx < 15 or full_idx + 17 > grp_full.shape[0]:
+                            continue
+                        last_idx = local_idx
+
+                        global_idx = c_start + local_idx
+                        t_spike = global_idx / sr
+                        wf = grp_full[full_idx - 15 : full_idx + 17, :]  # (32, C_g)
+                        chunk_spikes.append((global_idx, t_spike, g_idx, wf))
+
+                if not chunk_spikes:
+                    continue
+
+                # Sort spikes chronologically across groups
+                chunk_spikes.sort(key=lambda s: s[0])
+                spike_times = np.array([s[1] for s in chunk_spikes], dtype=np.float64)
+
+                # Build strided windows (matches Julia's startWind / stopWind logic)
+                start_winds = [0]
+                curr_t = spike_times[0]
+                for i in range(1, len(spike_times)):
+                    if spike_times[i] > curr_t + window_stride:
+                        start_winds.append(i)
+                        curr_t = spike_times[i]
+
+                for s_idx in start_winds:
+                    t0 = spike_times[s_idx]
+                    e_idx = int(
+                        np.searchsorted(spike_times, t0 + window_size, side="right")
+                    )
+                    if e_idx <= s_idx:
+                        continue
+
+                    win_spikes = chunk_spikes[s_idx:e_idx]
+                    mean_time = float(np.mean([s[1] for s in win_spikes]))
+                    idx_dat = [s[0] for s in win_spikes]
+                    grp_ids = [s[2] for s in win_spikes]
+
+                    # Nearest behavior sample
+                    if len(beh_t) > 0:
+                        b_idx = int(
+                            np.clip(
+                                np.searchsorted(beh_t, win_spikes[-1][1]),
+                                0,
+                                len(beh_t) - 1,
+                            )
+                        )
+                        is_gap = abs(mean_time - beh_t[b_idx]) > max_time_tolerance
+                        pos_val = (
+                            np.full(target_dim, np.nan, dtype=np.float32)
+                            if is_gap
+                            else beh_vals[b_idx]
+                        )
+                        t_beh = float(beh_t[b_idx])
+                    else:
+                        b_idx = -1
+                        pos_val = np.full(target_dim, np.nan, dtype=np.float32)
+                        t_beh = 0.0
+
+                    pos_2d = _fixed_pos_for_schema(pos_val, expected_len=2)
+                    feature_dict = {
+                        "pos_index": _int64_feature([b_idx]),
+                        "pos": _float_feature(pos_2d),
+                        "length": _int64_feature([len(win_spikes)]),
+                        "groups": _int64_feature(grp_ids),
+                        "time": _float_feature([mean_time]),
+                        "time_behavior": _float_feature([t_beh]),
+                        "indexInDat": _int64_feature(idx_dat),
+                    }
+
+                    # Per-group flattened waveforms (group0, group1, ...)
+                    for g in range(n_groups):
+                        # Transpose each (32, C_g) waveform to (C_g, 32) before stacking
+                        g_wfs = [s[3].T for s in win_spikes if s[2] == g]
+                        if g_wfs:
+                            # (N_g, C_g, 32) flattened in C-order matches Julia's column-major
+                            # (32, C_g, N_g) and TF's reshape([max_spikes, C_g, 32])
+                            stacked = np.ascontiguousarray(
+                                np.stack(g_wfs, axis=0), dtype=np.float32
+                            )
+                            feature_dict[f"group{g}"] = _float_feature(stacked)
+                        else:
+                            feature_dict[f"group{g}"] = _float_feature(
+                                np.empty(0, dtype=np.float32)
+                            )
+
+                    ex = tf.train.Example(
+                        features=tf.train.Features(feature=feature_dict)
+                    )
+                    writer.write(ex.SerializeToString())
+
+    return tfrec_path
 
 
 def get_params(pathToXml):
@@ -166,11 +419,13 @@ def get_behavior(
             MovAcc = f.root.optional.MovAcc[:].flatten().reshape(-1)
             MovTimes = f.root.optional.MovTimes[:].flatten().reshape(-1)
         else:
-            raise ValueError(
+            warn(
                 "this file does not contain MovAccTsd :"
                 + folder
                 + "optional_nnBehavior.mat"
             )
+            MovAcc = None
+            MovTimes = None
 
     if phase is not None:
         filename = os.path.join(folder, "nnBehavior_" + phase + ".mat")
@@ -498,6 +753,7 @@ def speed_filter(
 
         # Select the representative behavior to show
         epochToShow = []
+        id_sleep = []
         if IsMultiSessions:
             hab_list = [
                 re.search("hab", sessionNames[x], re.IGNORECASE)

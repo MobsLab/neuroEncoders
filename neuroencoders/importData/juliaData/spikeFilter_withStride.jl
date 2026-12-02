@@ -96,7 +96,7 @@ end
 
 function isInEpochs(time, epochs)
     if size(epochs, 1) > 0
-        return map(t -> sum((t .>= epochs[1:2:end-1, 1]) .* (t .< epochs[2:2:end, 1])) > 0, time)
+        return map(t -> sum((t .>= epochs[1:2:(end-1), 1]) .* (t .< epochs[2:2:end, 1])) > 0, time)
     else
         return map(t -> false, time)
     end
@@ -134,9 +134,21 @@ function extract_spike_parallel_safe(xmlPath, datPath, behavePath, fileName, thr
     behaveMat = h5open(behavePath)
     position_time = behaveMat["behavior"]["position_time"][:, :]
     positions = behaveMat["behavior"]["positions"][:, :]
-    sleepPeriods = haskey(behaveMat["behavior"], "sleepPeriods") ? behaveMat["behavior"]["sleepPeriods"][:, :] : Matrix{Float64}(undef, 0, 0)
-    if !isempty(sleepPeriods)
-        sleepPeriods = reshape(sleepPeriods, (size(sleepPeriods, 2), 1))
+    sleepPeriods = if haskey(behaveMat["behavior"], "sleepPeriods")
+        sp_raw = read(behaveMat["behavior"]["sleepPeriods"])
+        if ndims(sp_raw) == 0
+            sp_val = Float64(sp_raw[])
+            sp_val == 0.0 ? Matrix{Float64}(undef, 0, 0) : reshape([sp_val], 1, 1)
+        elseif isempty(sp_raw) || (length(sp_raw) == 1 && Float64(first(sp_raw)) == 0.0)
+            Matrix{Float64}(undef, 0, 0)
+        elseif ndims(sp_raw) == 1
+            reshape(Float64.(sp_raw), :, 1)
+        else
+            sp_mat = Float64.(sp_raw)
+            reshape(sp_mat, (size(sp_mat, 2), 1))
+        end
+    else
+        Matrix{Float64}(undef, 0, 0)
     end
 
     # Interpolator
@@ -239,7 +251,7 @@ function extract_spike_parallel_safe(xmlPath, datPath, behavePath, fileName, thr
                 possileSpike[g][1:current_chunk_len] .= sum(local_buffer[sidThresh:(sidThresh+current_chunk_len-1), ch_group] .< -thresh_vals, dims=2)[:, 1]
             end
 
-            possibleSpike_sum[g][2:current_chunk_len] .= noPreviousSpike[g][1:current_chunk_len-1] .* possileSpike[g][2:current_chunk_len]
+            possibleSpike_sum[g][2:current_chunk_len] .= noPreviousSpike[g][1:(current_chunk_len-1)] .* possileSpike[g][2:current_chunk_len]
             possibleSpike_sum[g][1] = possileSpike[g][1]
 
             for index_before in 1:14

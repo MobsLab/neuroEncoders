@@ -257,8 +257,6 @@ class MaskedBatchNormalization(tf.keras.layers.Layer):
                 "target_structure": self.target_structure,
                 "epsilon": self.epsilon,
                 "momentum": self.momentum,
-                "sigma": self.sigma,
-                "l_function_params": self.l_function_params,
             }
         )
         return config
@@ -268,12 +266,8 @@ class MaskedBatchNormalization(tf.keras.layers.Layer):
         epsilon = config.pop("epsilon", 1e-3)
         momentum = config.pop("momentum", 0.99)
         target_structure = config.pop("target_structure", None)
-        sigma = config.pop("sigma", None)
-        l_function_params = config.pop("l_function_params", None)
         return cls(
             target_structure=target_structure,
-            sigma=sigma,
-            l_function_params=l_function_params,
             epsilon=epsilon,
             momentum=momentum,
             **config,
@@ -4128,14 +4122,24 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
         self.neg = float(self.common_neg)
         self.maze_params = maze_params
         self.l_function_layer_params = l_function_layer_params
-        self.l_function_layer = LinearizationLayer(
-            maze_points=self.l_function_layer_params["maze_points"],
-            ts_proj=self.l_function_layer_params["ts_proj"],
-            device=self.l_function_layer_params.pop("device", self.deviceName),
-            name=self.l_function_layer_params.get("name", "linearization_layer"),
+        has_valid_l_func = (
+            isinstance(self.l_function_layer_params, dict)
+            and self.l_function_layer_params.get("maze_points") is not None
+            and self.l_function_layer_params.get("ts_proj") is not None
         )
-        self.sinkhorn_eps = sinkhorn_eps
+        if has_valid_l_func:
+            l_params = self.l_function_layer_params.copy()
+            self.l_function_layer = LinearizationLayer(
+                maze_points=l_params["maze_points"],
+                ts_proj=l_params["ts_proj"],
+                device=l_params.pop("device", self.deviceName),
+                name=l_params.get("name", "linearization_layer"),
+            )
+        else:
+            self.l_function_layer = None
+            self.l_function_layer_params = None
 
+        self.sinkhorn_eps = sinkhorn_eps
         with get_device_context(self.deviceName):
             self.allowed_mask_tf = tf.cast(
                 self.get_allowed_mask(use_tensorflow=True), tf.float32
@@ -4564,32 +4568,31 @@ class GaussianHeatmapLosses(tf.keras.losses.Loss, SpatialConstraintsMixin):
 
         coords_allowed = coords[allowed_idx_np]  # [N_allowed, 2]
 
-        # 3. Handle the linearization layer
-        _, lin_coords_np = self.l_function_layer.numpy_fn(
-            coords_allowed.astype(np.float32)
-        )
-
-        # 4. Build Cost Matrix in NumPy
-        li = lin_coords_np[None, :]  # [1, N_valid]
-        lj = lin_coords_np[:, None]  # [N_valid, 1]
-        C_raw = np.abs(li - lj)
-
-        # add euclidean distance too
+        # 3. Compute 2D Euclidean distance
         diff_2d = coords_allowed[:, None, :] - coords_allowed[None, :, :]
         C_eucl = np.sqrt(np.sum(np.square(diff_2d), axis=-1) + 1e-12)
 
-        # 5. Rescale and Store as Tensors
-        C_raw = 0.6 * C_raw + 0.4 * C_eucl
-        C_rescaled, info = rescale_cost_matrix(C_raw)
+        # 4. Blend with linearized distance if available, else pure Euclidean (open-field)
+        if self.l_function_layer is not None:
+            _, lin_coords_np = self.l_function_layer.numpy_fn(
+                coords_allowed.astype(np.float32)
+            )
+            li = lin_coords_np[None, :]  # [1, N_valid]
+            lj = lin_coords_np[:, None]  # [N_valid, 1]
+            C_lin = np.abs(li - lj)
+            C_raw = 0.6 * C_lin + 0.4 * C_eucl
+            self.lin_coords = tf.constant(lin_coords_np, dtype=self.storage_dtype)
+            self.lin_coords_np = lin_coords_np
+        else:
+            C_raw = C_eucl
+            self.lin_coords = None
+            self.lin_coords_np = None
 
-        # These are now truly constants that Keras can bake into the graph
+        # 5. Rescale and Store as Tensors
+        C_rescaled, info = rescale_cost_matrix(C_raw)
         self.cost_matrix = tf.constant(C_rescaled, dtype=self.storage_dtype)
-        self.lin_coords = tf.constant(lin_coords_np, dtype=self.storage_dtype)
         self.allowed_indices = tf.constant(allowed_idx_np, dtype=tf.int32)
-        self.cost_matrix_np = (
-            C_rescaled  # Store the NumPy version for any CPU-side computations
-        )
-        self.lin_coords_np = lin_coords_np
+        self.cost_matrix_np = C_rescaled
         self.allowed_indices_np = allowed_idx_np
 
         ####
@@ -5871,14 +5874,20 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
         super().__init__(name=name, **kwargs)
         self.temperature = float(temperature)
         self.sigma = float(sigma)
-        self.l_function_params = l_function_params
+
+        self.l_function = None
+        if (
+            isinstance(l_function_params, dict)
+            and l_function_params.get("maze_points") is not None
+            and l_function_params.get("ts_proj") is not None
+        ):
+            self.l_function_params = l_function_params
+            self.l_function = LinearizationLayer(**l_function_params)
+        else:
+            self.l_function_params = None
         self.learnable_temperature = bool(learnable_temperature)
         self.temperature_floor = float(temperature_floor)
         self.temperature_max = float(temperature_max)
-
-        self.l_function = None
-        if l_function_params is not None:
-            self.l_function = LinearizationLayer(**l_function_params)
 
     def __call__(self, y_true, y_pred=None, sample_weight=None):
         # Legacy call style in this codebase uses loss_layer([y_true, y_pred]).
@@ -6003,17 +6012,19 @@ class ContrastiveRegressionLoss(tf.keras.losses.Loss):
 
                 # 1. Get positions for weighting (linearized or 2D)
                 val_dim = val_full.shape[-1]
+                val_dim = val_full.shape[-1]
                 if self.l_function is not None and val_dim == 2:
-                    # we linearize xy to a single position value for kernel computation
+                    # Linearize xy to 1D maze position
                     _, linearized_pos = self.l_function(val_full)
                     pos = tf.expand_dims(tf.reshape(linearized_pos, [-1]), axis=-1)
+                elif val_dim == 2:
+                    # Open-field / no linearizer: use 2D Euclidean coordinates directly
+                    pos = val_full
                 elif val_dim == 1:
-                    # we already have a linear position value (e.g., distance along track), just reshape for kernel computation
                     pos = tf.expand_dims(tf.reshape(val_full, [-1]), axis=-1)
                 else:
                     raise ValueError(
-                        "ContrastiveRegressionLoss requires l_function_params to compute position weights. "
-                        "Please provide l_function_params for the LinearizationLayer."
+                        f"Unsupported position dimensionality ({val_dim}) in ContrastiveRegressionLoss."
                     )
 
                 pos = tf.cast(pos, dtype)

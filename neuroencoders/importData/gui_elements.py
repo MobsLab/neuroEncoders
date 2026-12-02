@@ -5,7 +5,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 from warnings import warn
 
 import matplotlib as matplotlib
@@ -3947,10 +3947,12 @@ class ModelPerformanceVisualizer:
 class OversamplingVisualizer:
     """Visualize the effect of oversampling resampling on spatial distribution"""
 
-    def __init__(self, gaussian_heatmap_model, l_function):
+    def __init__(self, gaussian_heatmap_model, l_function: Optional[Callable] = None):
         self.GaussianHeatmap = gaussian_heatmap_model
         self.GRID_H = gaussian_heatmap_model.GRID_H
         self.GRID_W = gaussian_heatmap_model.GRID_W
+        if l_function is None:
+            l_function = lambda x: np.linalg.norm(x, axis=1)
         self.l_function = l_function
 
     def extract_positions_from_dataset(self, dataset, max_samples=None):
